@@ -1,0 +1,18 @@
+/// S3/R2 HTTP/1.1 Server with AWS SigV4 (header + presigned + aws-chunked),
+/// virtual-hosted & path-style routing, Range/Conditionals, Multipart, Tagging, Versioning,
+/// CORS, Bucket Policies, and R2 Public Buckets.
+Package {
+    name: "server"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "rs", caps: [] }
+        Dep { name: "sigv4", caps: [] }
+        Dep { name: "s3xml", caps: [] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "engine", caps: [.Clock, .Fs, .Net] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Stdio]
+}

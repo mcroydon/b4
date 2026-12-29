@@ -1,0 +1,18 @@
+/// Embeddable pure-Blood S3/R2 object-store engine (`B4Store`).
+///
+/// Importable directly into `bloodmist` for zero-socket Cloudflare R2 bindings or served
+/// over HTTP/TLS by `pkg/server` (`b4 server`).
+Package {
+    name: "engine"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "rs", caps: [] }
+        Dep { name: "sigv4", caps: [] }
+        Dep { name: "s3xml", caps: [] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net] }
+    ]
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Fs, .Net]
+}

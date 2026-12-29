@@ -1,0 +1,15 @@
+/// `b4` CLI, S3/R2 server (`b4 server`), `4+2` RS storage daemon (`b4 node`), and presigner.
+Package {
+    name: "b4"
+    version: "0.1.0"
+    src: "."
+    entry: "b4.main"
+    deps: [
+        Dep { name: "rs", caps: [] }
+        Dep { name: "sigv4", caps: [] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Stdio] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+}

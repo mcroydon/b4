@@ -1,0 +1,128 @@
+namespace rs;
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "rs: 4+2 Cauchy Reed-Solomon survives ALL 15 double-shard failure combinations" {
+    let codec = Codec.new(4u32, 2u32)?
+    // Non-multiple-of-4 payload to exercise exact padding & trimming.
+    let payload: Vec<u8> = Vec.with_capacity(1337u64)
+    let st = 0x4234525312345678u64
+    for _ in 0u64..1337u64 {
+        st = st ^ (st << 13u64)
+        st = st ^ (st >> 7u64)
+        st = st ^ (st << 17u64)
+        payload.push((st & 0xffu64).to_u8())
+    }
+
+    let enc = codec.encode(payload)
+    assert(enc.shards.len() == 6u64)
+
+    // Test every single pair (drop_a, drop_b) out of 6 shards = 15 combinations!
+    let combos = 0u64
+    for drop_a in 0u64..6u64 {
+        for drop_b in (drop_a + 1u64)..6u64 {
+            let avail: Vec<Option<Shard>> = Vec.with_capacity(6u64)
+            for i in 0u64..6u64 {
+                if i == drop_a || i == drop_b {
+                    avail.push(.None)
+                } else {
+                    avail.push(.Some(enc.shards[i].clone()))
+                }
+            }
+            let dec = codec.decode(avail, enc.original_len)?
+            assert(bytes_eq(dec.data, payload))
+            assert(dec.repaired_shards.len() == 2u64)
+            // Repaired shards match the original shards bit-for-bit!
+            for r in 0u64..dec.repaired_shards.len() {
+                let idx = dec.repaired_shards[r].index.to_u64()
+                assert(dec.repaired_shards[r].checksum == enc.shards[idx].checksum)
+                assert(bytes_eq(dec.repaired_shards[r].data, enc.shards[idx].data))
+            }
+            combos = combos + 1u64
+        }
+    }
+    assert(combos == 15u64)
+}
+
+test "rs: silent disk bit-flip on one shard + missing second shard automatically detected and healed" {
+    let codec = Codec.new(4u32, 2u32)?
+    let payload = std.bytes.of_str("B4 pure-Blood R2/S3 erasure-coded object payload survives bit-rot!")
+    let enc = codec.encode(payload)
+
+    let avail: Vec<Option<Shard>> = []
+    for i in 0u64..6u64 {
+        if i == 0u64 {
+            // Missing shard 0 (dead storage daemon).
+            avail.push(.None)
+        } else if i == 2u64 {
+            // Silent bit-flip on shard 2 (corrupt disk sector on a second daemon!).
+            let bad = enc.shards[i].clone()
+            bad.data[0] = bad.data[0] ^ 0xffu8
+            avail.push(.Some(bad))
+        } else {
+            avail.push(.Some(enc.shards[i].clone()))
+        }
+    }
+
+    let dec = codec.decode(avail, enc.original_len)?
+    assert(bytes_eq(dec.data, payload))
+    assert(dec.repaired_shards.len() == 2u64)
+    assert(dec.repaired_shards[0].index == 0u32)
+    assert(dec.repaired_shards[1].index == 2u32)
+}
+
+test "rs: 3 missing shards on 4+2 cleanly fails with NotEnoughShards" {
+    let codec = Codec.new(4u32, 2u32)?
+    let enc = codec.encode(std.bytes.of_str("too many failures"))
+    let avail: Vec<Option<Shard>> = [
+        .None,
+        .None,
+        .None,
+        .Some(enc.shards[3].clone()),
+        .Some(enc.shards[4].clone()),
+        .Some(enc.shards[5].clone()),
+    ]
+    let got_err = false
+    let _ = try { codec.decode(avail, enc.original_len)?; true } catch {
+        Error.NotEnoughShards => { got_err = true; false }
+        Error.InvalidParams => false
+        Error.ShardSizeMismatch => false
+        Error.SingularMatrix => false
+    }
+    assert(got_err)
+}
+
+test "rs: edge payload sizes (0B, 1B, 3B, 4B, 5B) and 1+0 single-node pass-through" {
+    let rs42 = Codec.new(4u32, 2u32)?
+    let sizes: [u64; 5] = [0u64, 1u64, 3u64, 4u64, 5u64]
+    for si in 0u64..5u64 {
+        let n = sizes[si]
+        let p: Vec<u8> = Vec.with_capacity(n)
+        for b in 0u64..n { p.push(((b * 37u64 + 11u64) & 0xffu64).to_u8()) }
+        let enc = rs42.encode(p)
+        let avail: Vec<Option<Shard>> = [
+            .None,
+            .Some(enc.shards[1].clone()),
+            .Some(enc.shards[2].clone()),
+            .None,
+            .Some(enc.shards[4].clone()),
+            .Some(enc.shards[5].clone()),
+        ]
+        let dec = rs42.decode(avail, enc.original_len)?
+        assert(bytes_eq(dec.data, p))
+    }
+
+    // Single-node 1+0 mode works identically with zero parity overhead.
+    let rs10 = Codec.new(1u32, 0u32)?
+    let p10 = std.bytes.of_str("single-node-embedded")
+    let enc10 = rs10.encode(p10)
+    assert(enc10.shards.len() == 1u64)
+    let dec10 = rs10.decode([.Some(enc10.shards[0].clone())], enc10.original_len)?
+    assert(bytes_eq(dec10.data, p10))
+}

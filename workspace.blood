@@ -1,0 +1,13 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/rs",
+        "pkg/sigv4",
+        "pkg/s3xml",
+        "pkg/chunk",
+        "pkg/meta",
+        "pkg/engine",
+        "pkg/server",
+        "app/b4",
+    ]
+}

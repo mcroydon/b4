@@ -1,0 +1,644 @@
+/// Pure-Blood AWS Signature Version 4 (`AWS4-HMAC-SHA256`), Presigned URLs,
+/// `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` chunk decoding, and S3 ETag / Content-MD5 helpers.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Uses `std.crypto.sha256`, `std.crypto.hmac_sha256`,
+/// and `std.crypto.md5` with constant-time signature comparison.
+namespace sigv4;
+
+pub const EMPTY_SHA256_HEX: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+pub const UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+pub const STREAMING_PAYLOAD: str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+
+@derive(Copy, Eq)
+pub enum Error {
+    MalformedAuthHeader
+    UnsupportedAlgorithm
+    MissingParameter
+    SignatureMismatch
+    ExpiredPresignedUrl
+    MalformedAwsChunked
+}
+
+pub struct HeaderKV {
+    pub name: str
+    pub value: str
+}
+
+pub struct ParsedAuth {
+    pub access_key: str
+    pub date_stamp: str
+    pub aws_region: str
+    pub service: str
+    pub signed_headers: Vec<str>
+    pub signature: str
+}
+
+pub struct CanonicalRequestInput {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<HeaderKV>
+    pub signed_headers: Vec<str>
+    pub payload_hash: str
+    pub amz_date: str
+    pub date_stamp: str
+    pub aws_region: str
+    pub service: str
+}
+
+/// Converts raw bytes to lowercase hexadecimal string.
+pub fn to_hex_lower(data: [u8]) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push(hex[((b >> 4u8) & 0x0fu8).to_u64()])
+        out.push(hex[(b & 0x0fu8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Computes lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let d = std.crypto.sha256(data)
+    to_hex_lower(d)
+}
+
+/// Computes lowercase hex MD5 digest of `data` (used for S3 single-part ETags).
+pub fn md5_hex(data: [u8]) -> str {
+    let d = std.crypto.md5(data)
+    to_hex_lower(d)
+}
+
+/// Computes raw 16-byte MD5 digest of `data`.
+pub fn md5_raw(data: [u8]) -> [u8; 16] {
+    std.crypto.md5(data)
+}
+
+/// Computes standard RFC 4648 base64 of `data` (used to verify S3 `Content-MD5` headers).
+pub fn base64_encode(data: [u8]) -> str {
+    let tbl = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out: Vec<u8> = Vec.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(tbl[((triple >> 18u32) & 0x3fu32).to_u64()])
+        out.push(tbl[((triple >> 12u32) & 0x3fu32).to_u64()])
+        out.push(if has1 { tbl[((triple >> 6u32) & 0x3fu32).to_u64()] } else { 61u8 })
+        out.push(if has2 { tbl[(triple & 0x3fu32).to_u64()] } else { 61u8 })
+        i = i + 3u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Computes S3 `Content-MD5` header value (`base64(md5(data))`).
+pub fn md5_base64(data: [u8]) -> str {
+    let raw = std.crypto.md5(data)
+    base64_encode(raw)
+}
+
+/// Computes the exact S3 Multipart Upload composite ETag: `<md5(concat(raw_part_md5s))>-<part_count>`.
+pub fn composite_etag(part_md5s: Vec<[u8; 16]>) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(part_md5s.len() * 16u64)
+    for i in 0u64..part_md5s.len() {
+        for b in 0u64..16u64 {
+            buf.push(part_md5s[i][b])
+        }
+    }
+    "${md5_hex(buf)}-${part_md5s.len()}"
+}
+
+/// Constant-time comparison of two equal-length ASCII strings (for signature checks).
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    let diff = 0u8
+    for i in 0u64..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
+}
+
+/// Exact AWS SigV4 RFC 3986 URI percent-encoding.
+/// Unreserved bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) pass through; `/` passes through
+/// when `encode_slash == false`. All other bytes encode as uppercase `%XX`.
+pub fn uri_encode(s: str, encode_slash: bool) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 16u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let is_unreserved = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if is_unreserved || (!encode_slash && c == 47u8) {
+            out.push(c)
+        } else {
+            out.push(37u8)
+            out.push(hex[((c >> 4u8) & 0x0fu8).to_u64()])
+            out.push(hex[(c & 0x0fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Decodes percent-encoded URI component (treats `+` literally unless `plus_as_space` is true).
+pub fn uri_decode(s: str, plus_as_space: bool) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            match hex_val(b[i + 1u64]) {
+                .Some(hi) => match hex_val(b[i + 2u64]) {
+                    .Some(lo) => {
+                        out.push((hi << 4u8) | lo)
+                        i = i + 3u64
+                        continue
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        } else if plus_as_space && b[i] == 43u8 {
+            out.push(32u8)
+            i = i + 1u64
+            continue
+        }
+        out.push(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Parses an AWS SigV4 `Authorization` HTTP header.
+pub fn parse_authorization(header: str) -> ParsedAuth fails { Error } {
+    let trimmed = header.trim()
+    if !trimmed.starts_with("AWS4-HMAC-SHA256 ") {
+        fail Error.UnsupportedAlgorithm
+    }
+    let hb = std.bytes.of_str(trimmed)
+    let rest = std.text.from_utf8_lossy(hb[17u64..hb.len()])
+    let parts = rest.split(",")
+
+    let cred_str = ""
+    let signed_str = ""
+    let sig_str = ""
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("Credential=") {
+            let pb = std.bytes.of_str(p)
+            cred_str = std.text.from_utf8_lossy(pb[11u64..pb.len()]).trim()
+        } else if p.starts_with("SignedHeaders=") {
+            let pb = std.bytes.of_str(p)
+            signed_str = std.text.from_utf8_lossy(pb[14u64..pb.len()]).trim()
+        } else if p.starts_with("Signature=") {
+            let pb = std.bytes.of_str(p)
+            sig_str = std.text.from_utf8_lossy(pb[10u64..pb.len()]).trim()
+        }
+    }
+    if cred_str.is_empty() || signed_str.is_empty() || sig_str.is_empty() {
+        fail Error.MalformedAuthHeader
+    }
+    let cparts = cred_str.split("/")
+    if cparts.len() != 5u64 || cparts[4] != "aws4_request" {
+        fail Error.MalformedAuthHeader
+    }
+    let sh_raw = signed_str.split(";")
+    let sh: Vec<str> = Vec.with_capacity(sh_raw.len())
+    for i in 0u64..sh_raw.len() {
+        let h = ascii_lower(sh_raw[i].trim())
+        if !h.is_empty() { sh.push(h) }
+    }
+    ParsedAuth {
+        access_key: cparts[0].clone(),
+        date_stamp: cparts[1].clone(),
+        aws_region: cparts[2].clone(),
+        service: cparts[3].clone(),
+        signed_headers: sh,
+        signature: ascii_lower(sig_str),
+    }
+}
+
+pub struct SigningScope {
+    pub date_stamp: str
+    pub aws_region: str
+    pub service: str
+}
+
+/// Derives the 32-byte AWS SigV4 signing key (`kSigning`).
+pub fn derive_signing_key(secret: str, scope: SigningScope) -> [u8; 32] {
+    let k_secret = std.bytes.of_str("AWS4${secret}")
+    let k_date = std.crypto.hmac_sha256(k_secret, std.bytes.of_str(scope.date_stamp))
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(scope.aws_region))
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str(scope.service))
+    std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
+}
+
+/// Builds the canonical query string per AWS SigV4 spec (optionally omitting `X-Amz-Signature`).
+pub fn canonical_query_string(raw_query: str, omit_signature: bool) -> str {
+    if raw_query.is_empty() { return "" }
+    let parts = raw_query.split("&")
+    let pairs: Vec<(str, str)> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        let pb = std.bytes.of_str(p)
+        let eq: Option<u64> = for k in 0u64..pb.len() {
+            if pb[k] == 61u8 { break .Some(k) }
+        } else {
+            .None
+        }
+        let (k_raw, v_raw) = match eq {
+            .Some(idx) => (
+                std.text.from_utf8_lossy(pb[0u64..idx]),
+                std.text.from_utf8_lossy(pb[(idx + 1u64)..pb.len()]),
+            )
+            .None => (p.clone(), "")
+        }
+        let k_dec = uri_decode(k_raw, true)
+        if omit_signature && k_dec == "X-Amz-Signature" {
+            continue
+        }
+        let v_dec = uri_decode(v_raw, true)
+        pairs.push((uri_encode(k_dec, true), uri_encode(v_dec, true)))
+    }
+    // Sort lexicographically by (encoded_key, encoded_val).
+    for i in 1u64..pairs.len() {
+        let j = i
+        while j > 0u64 {
+            let (pk, pv) = pairs[j - 1u64].clone()
+            let (ck, cv) = pairs[j].clone()
+            if ck < pk || (ck == pk && cv < pv) {
+                pairs[j - 1u64] = (ck, cv)
+                pairs[j] = (pk, pv)
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out = ""
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out = "${out}&" }
+        let (ek, ev) = pairs[i]
+        out = "${out}${ek}=${ev}"
+    }
+    out
+}
+
+/// Computes the 64-character lowercase hex AWS SigV4 signature for `input`.
+pub fn compute_signature(input: CanonicalRequestInput, secret: str, omit_query_sig: bool) -> str {
+    // 1. Canonical URI (preserve slashes, decode first to avoid double-encoding).
+    let canon_uri = if input.path.is_empty() {
+        "/"
+    } else {
+        uri_encode(uri_decode(input.path, false), false)
+    }
+
+    // 2. Canonical query string.
+    let canon_qs = canonical_query_string(input.query, omit_query_sig)
+
+    // 3. Sort signed_headers and construct canonical headers block.
+    let sh: Vec<str> = Vec.with_capacity(input.signed_headers.len())
+    for i in 0u64..input.signed_headers.len() {
+        sh.push(ascii_lower(input.signed_headers[i]))
+    }
+    sort_strs(mut sh)
+
+    let canon_hdrs = ""
+    let signed_hdrs_line = ""
+    for i in 0u64..sh.len() {
+        let name = sh[i]
+        if i > 0u64 { signed_hdrs_line = "${signed_hdrs_line};" }
+        signed_hdrs_line = "${signed_hdrs_line}${name}"
+
+        // Collect all values for `name` joined by `,` with collapsed internal whitespace.
+        let combined = ""
+        let first = true
+        for hi in 0u64..input.headers.len() {
+            if ascii_lower(input.headers[hi].name) == name {
+                let norm = collapse_spaces(input.headers[hi].value.trim())
+                if first {
+                    combined = norm
+                    first = false
+                } else {
+                    combined = "${combined},${norm}"
+                }
+            }
+        }
+        canon_hdrs = "${canon_hdrs}${name}:${combined}\n"
+    }
+
+    let canon_req = "${input.method}\n${canon_uri}\n${canon_qs}\n${canon_hdrs}\n${signed_hdrs_line}\n${input.payload_hash}"
+    let canon_req_hash = sha256_hex(std.bytes.of_str(canon_req))
+    let scope = "${input.date_stamp}/${input.aws_region}/${input.service}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${input.amz_date}\n${scope}\n${canon_req_hash}"
+    let signing_key = derive_signing_key(secret, SigningScope {
+        date_stamp: input.date_stamp.clone(),
+        aws_region: input.aws_region.clone(),
+        service: input.service.clone(),
+    })
+    let sig_raw = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(string_to_sign))
+    to_hex_lower(sig_raw)
+}
+
+pub struct HeaderVerifyInput {
+    pub auth_header: str
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<HeaderKV>
+    pub amz_date: str
+    pub payload_hash: str
+    pub secret: str
+}
+
+/// Verifies an incoming HTTP request authenticated via `Authorization: AWS4-HMAC-SHA256 ...`.
+pub fn verify_header_request(v: HeaderVerifyInput) -> ParsedAuth fails { Error } {
+    let parsed = parse_authorization(v.auth_header)?
+    let expected = compute_signature(CanonicalRequestInput {
+        method: v.method.clone(),
+        path: v.path.clone(),
+        query: v.query.clone(),
+        headers: v.headers.clone(),
+        signed_headers: parsed.signed_headers.clone(),
+        payload_hash: v.payload_hash.clone(),
+        amz_date: v.amz_date.clone(),
+        date_stamp: parsed.date_stamp.clone(),
+        aws_region: parsed.aws_region.clone(),
+        service: parsed.service.clone(),
+    }, v.secret, false)
+    if !ct_eq_str(expected, parsed.signature) {
+        fail Error.SignatureMismatch
+    }
+    parsed
+}
+
+/// Verifies an incoming Presigned URL request (`X-Amz-Algorithm=AWS4-HMAC-SHA256&...`).
+pub fn verify_presigned_request(
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<HeaderKV>,
+    secret: str,
+    now_epoch_s: i64,
+) -> ParsedAuth fails { Error } {
+    let algo = query_get(query, "X-Amz-Algorithm") ?? ""
+    if algo != "AWS4-HMAC-SHA256" { fail Error.UnsupportedAlgorithm }
+    let cred = query_get(query, "X-Amz-Credential") ?? ""
+    let amz_date = query_get(query, "X-Amz-Date") ?? ""
+    let expires_s = query_get(query, "X-Amz-Expires") ?? ""
+    let signed_s = query_get(query, "X-Amz-SignedHeaders") ?? ""
+    let sig = ascii_lower(query_get(query, "X-Amz-Signature") ?? "")
+    if cred.is_empty() || amz_date.is_empty() || signed_s.is_empty() || sig.is_empty() {
+        fail Error.MissingParameter
+    }
+
+    // Check expiration if now_epoch_s > 0 and X-Amz-Expires is present.
+    if now_epoch_s > 0i64 && !expires_s.is_empty() {
+        let exp_sec = try { std.num.parse_u64(expires_s)? } catch {
+            std.Malformed { .. } => fail Error.MissingParameter
+            std.Overflow { .. } => fail Error.MissingParameter
+        }
+        match parse_amz_date_epoch(amz_date) {
+            .Some(signed_epoch) => {
+                if now_epoch_s > signed_epoch + exp_sec.to_i64() {
+                    fail Error.ExpiredPresignedUrl
+                }
+            }
+            .None => fail Error.MissingParameter
+        }
+    }
+
+    let cparts = cred.split("/")
+    if cparts.len() != 5u64 || cparts[4] != "aws4_request" {
+        fail Error.MalformedAuthHeader
+    }
+    let sh_raw = signed_s.split(";")
+    let sh: Vec<str> = Vec.with_capacity(sh_raw.len())
+    for i in 0u64..sh_raw.len() {
+        let h = ascii_lower(sh_raw[i].trim())
+        if !h.is_empty() { sh.push(h) }
+    }
+    let expected = compute_signature(CanonicalRequestInput {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: headers.clone(),
+        signed_headers: sh.clone(),
+        payload_hash: UNSIGNED_PAYLOAD,
+        amz_date: amz_date.clone(),
+        date_stamp: cparts[1].clone(),
+        aws_region: cparts[2].clone(),
+        service: cparts[3].clone(),
+    }, secret, true)
+    if !ct_eq_str(expected, sig) {
+        fail Error.SignatureMismatch
+    }
+    ParsedAuth {
+        access_key: cparts[0].clone(),
+        date_stamp: cparts[1].clone(),
+        aws_region: cparts[2].clone(),
+        service: cparts[3].clone(),
+        signed_headers: sh,
+        signature: sig,
+    }
+}
+
+pub struct PresignInput {
+    pub method: str
+    pub host: str
+    pub path: str
+    pub access_key: str
+    pub secret: str
+    pub aws_region: str
+    pub amz_date: str
+    pub expires_s: u64
+}
+
+/// Generates a presigned S3 URL query string for `input`.
+pub fn build_presigned_query(p: PresignInput) -> str {
+    let db = std.bytes.of_str(p.amz_date)
+    let date_stamp = if db.len() >= 8u64 { std.text.from_utf8_lossy(db[0u64..8u64]) } else { "19700101" }
+    let cred = uri_encode("${p.access_key}/${date_stamp}/${p.aws_region}/s3/aws4_request", true)
+    let base_q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${cred}&X-Amz-Date=${p.amz_date}&X-Amz-Expires=${p.expires_s}&X-Amz-SignedHeaders=host"
+    let sig = compute_signature(CanonicalRequestInput {
+        method: p.method.clone(),
+        path: p.path.clone(),
+        query: base_q.clone(),
+        headers: [HeaderKV { name: "host", value: p.host.clone() }],
+        signed_headers: ["host"],
+        payload_hash: UNSIGNED_PAYLOAD,
+        amz_date: p.amz_date.clone(),
+        date_stamp,
+        aws_region: p.aws_region.clone(),
+        service: "s3",
+    }, p.secret, true)
+    "${base_q}&X-Amz-Signature=${sig}"
+}
+
+/// Decodes an AWS `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` chunked body into raw object bytes.
+///
+/// Format: `<hex-size>;chunk-signature=<64hex>\r\n<size bytes>\r\n ... 0;chunk-signature=<64hex>\r\n\r\n`
+pub fn decode_aws_chunked_payload(raw: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        // Find \r\n ending the chunk header line.
+        let crlf_opt: Option<u64> = for i in pos..(if n >= 2u64 { n - 1u64 } else { pos }) {
+            if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(crlf) = crlf_opt else { fail Error.MalformedAwsChunked }
+        // Parse leading hex digits up to `;` or end of line.
+        let hex_end = crlf
+        for i in pos..crlf {
+            if raw[i] == 59u8 { hex_end = i; break }
+        }
+        if hex_end == pos { fail Error.MalformedAwsChunked }
+        let chunk_len = 0u64
+        for i in pos..hex_end {
+            let .Some(d) = hex_val(raw[i]) else { fail Error.MalformedAwsChunked }
+            chunk_len = (chunk_len << 4u64) | d.to_u64()
+        }
+        pos = crlf + 2u64
+        if chunk_len == 0u64 {
+            return out
+        }
+        if n - pos < chunk_len + 2u64 {
+            fail Error.MalformedAwsChunked
+        }
+        for b in pos..(pos + chunk_len) {
+            out.push(raw[b])
+        }
+        pos = pos + chunk_len
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            fail Error.MalformedAwsChunked
+        }
+        pos = pos + 2u64
+    }
+    fail Error.MalformedAwsChunked
+}
+
+priv fn query_get(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        let pb = std.bytes.of_str(p)
+        let eq: Option<u64> = for k in 0u64..pb.len() {
+            if pb[k] == 61u8 { break .Some(k) }
+        } else {
+            .None
+        }
+        match eq {
+            .Some(idx) => {
+                let k_dec = uri_decode(std.text.from_utf8_lossy(pb[0u64..idx]), true)
+                if k_dec == key {
+                    return .Some(uri_decode(std.text.from_utf8_lossy(pb[(idx + 1u64)..pb.len()]), true))
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn parse_amz_date_epoch(s: str) -> Option<i64> {
+    // Format: YYYYMMDDTHHMMSSZ (16 chars)
+    let b = std.bytes.of_str(s)
+    if b.len() != 16u64 || b[8] != 84u8 || b[15] != 90u8 { return .None }
+    let y = parse_digits_i64(b[0u64..4u64])?
+    let mo = parse_digits_i64(b[4u64..6u64])?
+    let d = parse_digits_i64(b[6u64..8u64])?
+    let hh = parse_digits_i64(b[9u64..11u64])?
+    let mm = parse_digits_i64(b[11u64..13u64])?
+    let ss = parse_digits_i64(b[13u64..15u64])?
+    // Howard Hinnant days-from-civil algorithm.
+    let y2 = if mo <= 2i64 { y - 1i64 } else { y }
+    let era = if y2 >= 0i64 { y2 / 400i64 } else { (y2 - 399i64) / 400i64 }
+    let yoe = y2 - era * 400i64
+    let m_adj = if mo > 2i64 { mo - 3i64 } else { mo + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    .Some(days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss)
+}
+
+priv fn parse_digits_i64(b: [u8]) -> Option<i64> {
+    let acc = 0i64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some(c - 55u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let prev_sp = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 {
+            if !prev_sp {
+                out.push(32u8)
+                prev_sp = true
+            }
+        } else {
+            out.push(c)
+            prev_sp = false
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn sort_strs(mut xs: Vec<str>) {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j] < xs[j - 1u64] {
+            let tmp = xs[j - 1u64].clone()
+            xs[j - 1u64] = xs[j].clone()
+            xs[j] = tmp
+            j = j - 1u64
+        }
+    }
+}

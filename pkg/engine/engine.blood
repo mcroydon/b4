@@ -1,0 +1,418 @@
+/// High-level embeddable S3 / Backblaze B2 / Cloudflare R2 Object Store Engine (`B4Store`).
+namespace engine;
+
+@derive(Copy, Eq)
+pub enum Error {
+    BucketAlreadyExists
+    BucketNotFound
+    BucketNotEmpty
+    InvalidBucketName
+    ObjectNotFound
+    PreconditionFailed
+    BadDigest
+    InvalidRange
+    UploadNotFound
+    InvalidPart
+    StorageError
+}
+
+pub struct PutOptions {
+    pub content_type: str
+    pub cache_control: str
+    pub content_md5: str
+    pub if_none_match_star: bool
+    pub user_meta: Vec<s3xml.TagKV>
+}
+
+pub fn PutOptions.default() -> PutOptions {
+    PutOptions {
+        content_type: "application/octet-stream",
+        cache_control: "",
+        content_md5: "",
+        if_none_match_star: false,
+        user_meta: [],
+    }
+}
+
+pub struct PutResult {
+    pub etag: str
+    pub version_id: str
+}
+
+pub struct GetResult {
+    pub record: meta.ObjectRecord
+    pub data: Vec<u8>
+    pub repaired_shards: u64
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub buckets: u64
+    pub objects: u64
+    pub total_bytes: u64
+    pub rs_repairs_total: u64
+    pub data_shards: u32
+    pub parity_shards: u32
+    pub storage_nodes: u64
+    pub bloodpact_nodes: u64
+}
+
+pub struct B4Store {
+    pub chunk_config: chunk.Config
+    pub meta_store: meta.Store
+    pub rs_repairs_total: u64
+}
+
+pub fn B4Store.open(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>) -> B4Store needs { std.sys.Fs } {
+    let ms = meta.Store.open(chunk_config.data_dir, bloodpact_addrs)
+    B4Store { chunk_config: chunk_config.clone(), meta_store: ms, rs_repairs_total: 0u64 }
+}
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+priv fn map_meta_err(e: meta.Error) -> Error {
+    match e {
+        .BucketAlreadyExists => .BucketAlreadyExists
+        .BucketNotFound => .BucketNotFound
+        .BucketNotEmpty => .BucketNotEmpty
+        .InvalidBucketName => .InvalidBucketName
+        .ObjectNotFound => .ObjectNotFound
+        .PreconditionFailed => .PreconditionFailed
+        .UploadNotFound => .UploadNotFound
+        .InvalidPart => .InvalidPart
+        .IoFailed => .StorageError
+        .CorruptMeta => .StorageError
+    }
+}
+
+pub fn B4Store.stats(this: B4Store) -> Stats {
+    let active_objs = 0u64
+    let bytes = 0u64
+    for i in 0u64..this.meta_store.objects.len() {
+        if !this.meta_store.objects[i].is_delete_marker {
+            active_objs = active_objs + 1u64
+            bytes = bytes + this.meta_store.objects[i].size
+        }
+    }
+    Stats {
+        buckets: this.meta_store.buckets.len(),
+        objects: active_objs,
+        total_bytes: bytes,
+        rs_repairs_total: this.rs_repairs_total,
+        data_shards: this.chunk_config.data_shards,
+        parity_shards: this.chunk_config.parity_shards,
+        storage_nodes: this.chunk_config.storage_nodes.len(),
+        bloodpact_nodes: this.meta_store.bloodpact_addrs.len(),
+    }
+}
+
+pub fn B4Store.create_bucket(mut this: B4Store, name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    try { this.meta_store.create_bucket(name, now_epoch_s())? } catch { e => fail map_meta_err(e) }
+}
+
+pub fn B4Store.delete_bucket(mut this: B4Store, name: str) needs { std.sys.Fs } fails { Error } {
+    try { this.meta_store.delete_bucket(name)? } catch { e => fail map_meta_err(e) }
+}
+
+pub fn B4Store.list_buckets(this: B4Store) -> Vec<s3xml.BucketSummary> {
+    let out: Vec<s3xml.BucketSummary> = Vec.with_capacity(this.meta_store.buckets.len())
+    for i in 0u64..this.meta_store.buckets.len() {
+        let b = this.meta_store.buckets[i]
+        out.push(s3xml.BucketSummary {
+            name: b.name.clone(),
+            creation_iso: s3xml.format_iso8601_utc(b.created_epoch_s),
+        })
+    }
+    out
+}
+
+pub fn B4Store.put_object(
+    mut this: B4Store,
+    bucket: str,
+    key: str,
+    payload: [u8],
+    options: PutOptions,
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    if this.meta_store.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
+
+    // Verify Content-MD5 if supplied by client (strict S3 integrity check!).
+    if !options.content_md5.trim().is_empty() {
+        let actual_b64 = sigv4.md5_base64(payload)
+        if !sigv4.ct_eq_str(actual_b64, options.content_md5.trim()) {
+            fail Error.BadDigest
+        }
+    }
+
+    let etag = sigv4.md5_hex(payload)
+    let blob_id = this.meta_store.next_id("obj")
+    let vid = this.meta_store.next_id("v")
+    let manifest = try { chunk.write_blob(this.chunk_config, blob_id, payload)? } catch {
+        chunk.Error.IoFailed => fail Error.StorageError
+        chunk.Error.InvalidConfig => fail Error.StorageError
+        chunk.Error.NotEnoughStorageNodes => fail Error.StorageError
+        chunk.Error.CorruptLocalBlob => fail Error.StorageError
+        chunk.Error.ReconstructionFailed => fail Error.StorageError
+        chunk.Error.InvalidShardId => fail Error.StorageError
+    }
+
+    let ct = if options.content_type.is_empty() { "application/octet-stream" } else { options.content_type.clone() }
+    let rec = meta.ObjectRecord {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        version_id: vid.clone(),
+        is_delete_marker: false,
+        etag: etag.clone(),
+        size: payload.len(),
+        content_type: ct,
+        cache_control: options.cache_control.clone(),
+        created_epoch_s: now_epoch_s(),
+        user_meta: options.user_meta.clone(),
+        tags: [],
+        manifest,
+    }
+    let replaced = try { this.meta_store.put_object(rec, options.if_none_match_star)? } catch { e => fail map_meta_err(e) }
+    match replaced {
+        .Some(old_m) => chunk.delete_blob(this.chunk_config, old_m)
+        .None => {}
+    }
+    PutResult { etag, version_id: vid }
+}
+
+pub fn B4Store.head_object(this: B4Store, bucket: str, key: str, version_id: str) -> meta.ObjectRecord fails { Error } {
+    if this.meta_store.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
+    let .Some(oi) = this.meta_store.find_object_version(bucket, key, version_id) else { fail Error.ObjectNotFound }
+    let rec = this.meta_store.objects[oi]
+    if rec.is_delete_marker { fail Error.ObjectNotFound }
+    rec.clone()
+}
+
+pub fn B4Store.get_object(
+    mut this: B4Store,
+    bucket: str,
+    key: str,
+    version_id: str,
+) -> GetResult needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    let rec = this.head_object(bucket, key, version_id)?
+    let rr = try { chunk.read_blob(this.chunk_config, rec.manifest)? } catch {
+        chunk.Error.IoFailed => fail Error.StorageError
+        chunk.Error.InvalidConfig => fail Error.StorageError
+        chunk.Error.NotEnoughStorageNodes => fail Error.StorageError
+        chunk.Error.CorruptLocalBlob => fail Error.StorageError
+        chunk.Error.ReconstructionFailed => fail Error.StorageError
+        chunk.Error.InvalidShardId => fail Error.StorageError
+    }
+    this.rs_repairs_total = this.rs_repairs_total + rr.repaired_count
+    GetResult { record: rec, data: rr.data, repaired_shards: rr.repaired_count }
+}
+
+pub fn B4Store.delete_object(
+    mut this: B4Store,
+    bucket: str,
+    key: str,
+    version_id: str,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    let (old_m, vid, is_dm) = try { this.meta_store.delete_object(bucket, key, version_id, now_epoch_s())? } catch { e => fail map_meta_err(e) }
+    match old_m {
+        .Some(m) => chunk.delete_blob(this.chunk_config, m)
+        .None => {}
+    }
+    (vid, is_dm)
+}
+
+pub struct CopySpec {
+    pub src_bucket: str
+    pub src_key: str
+    pub dst_bucket: str
+    pub dst_key: str
+}
+
+pub fn B4Store.copy_object(
+    mut this: B4Store,
+    spec: CopySpec,
+    replace_meta: Option<PutOptions>,
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    let got = this.get_object(spec.src_bucket, spec.src_key, "")?
+    let options = match replace_meta {
+        .Some(o) => o
+        .None => PutOptions {
+            content_type: got.record.content_type.clone(),
+            cache_control: got.record.cache_control.clone(),
+            content_md5: "",
+            if_none_match_star: false,
+            user_meta: got.record.user_meta.clone(),
+        }
+    }
+    this.put_object(spec.dst_bucket, spec.dst_key, got.data, options)?
+}
+
+pub fn B4Store.list_objects(this: B4Store, q: meta.ListQuery) -> meta.ListPage fails { Error } {
+    try { this.meta_store.list_objects(q)? } catch { e => fail map_meta_err(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Multipart Uploads (`CreateMultipartUpload`, `UploadPart`, `Complete`, `Abort`, `ListParts`)
+// ---------------------------------------------------------------------------
+
+pub fn B4Store.create_multipart(
+    mut this: B4Store,
+    bucket: str,
+    key: str,
+    options: PutOptions,
+) -> str needs { std.sys.Clock } fails { Error } {
+    if this.meta_store.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
+    let uid = this.meta_store.next_id("mpu")
+    let ct = if options.content_type.is_empty() { "application/octet-stream" } else { options.content_type.clone() }
+    this.meta_store.uploads.push(meta.MultipartUpload {
+        upload_id: uid.clone(),
+        bucket: bucket.clone(),
+        key: key.clone(),
+        content_type: ct,
+        cache_control: options.cache_control.clone(),
+        user_meta: options.user_meta.clone(),
+        created_epoch_s: now_epoch_s(),
+        parts: [],
+    })
+    uid
+}
+
+pub fn B4Store.upload_part(
+    mut this: B4Store,
+    upload_id: str,
+    part_number: u32,
+    payload: [u8],
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    if part_number == 0u32 || part_number > 10000u32 { fail Error.InvalidPart }
+    let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
+    let md5_r = sigv4.md5_raw(payload)
+    let etag = sigv4.to_hex_lower(md5_r)
+    let blob_id = this.meta_store.next_id("part")
+    let manifest = try { chunk.write_blob(this.chunk_config, blob_id, payload)? } catch {
+        chunk.Error.IoFailed => fail Error.StorageError
+        chunk.Error.InvalidConfig => fail Error.StorageError
+        chunk.Error.NotEnoughStorageNodes => fail Error.StorageError
+        chunk.Error.CorruptLocalBlob => fail Error.StorageError
+        chunk.Error.ReconstructionFailed => fail Error.StorageError
+        chunk.Error.InvalidShardId => fail Error.StorageError
+    }
+    let part = meta.MultipartPart {
+        part_number,
+        etag: etag.clone(),
+        md5_raw: md5_r,
+        size: payload.len(),
+        created_epoch_s: now_epoch_s(),
+        manifest,
+    }
+    // Replace existing part_number or append.
+    let replaced = for pi in 0u64..this.meta_store.uploads[ui].parts.len() {
+        if this.meta_store.uploads[ui].parts[pi].part_number == part_number {
+            let old_m = this.meta_store.uploads[ui].parts[pi].manifest.clone()
+            this.meta_store.uploads[ui].parts[pi] = part.clone()
+            chunk.delete_blob(this.chunk_config, old_m)
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        this.meta_store.uploads[ui].parts.push(part)
+    }
+    etag
+}
+
+pub fn B4Store.complete_multipart(
+    mut this: B4Store,
+    upload_id: str,
+    requested_parts: Vec<s3xml.CompletePart>,
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    if requested_parts.is_empty() { fail Error.InvalidPart }
+    let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
+    let up = this.meta_store.uploads[ui].clone()
+
+    // Verify parts exist, are strictly ascending, and match ETags; reassemble combined payload.
+    let combined: Vec<u8> = []
+    let md5s: Vec<[u8; 16]> = Vec.with_capacity(requested_parts.len())
+    let prev_pn = 0u32
+    for ri in 0u64..requested_parts.len() {
+        let req_p = requested_parts[ri]
+        if req_p.part_number <= prev_pn { fail Error.InvalidPart }
+        prev_pn = req_p.part_number
+        let found: Option<u64> = for pi in 0u64..up.parts.len() {
+            if up.parts[pi].part_number == req_p.part_number { break .Some(pi) }
+        } else {
+            .None
+        }
+        let .Some(pi) = found else { fail Error.InvalidPart }
+        let stored_p = up.parts[pi]
+        if !req_p.etag.is_empty() && stored_p.etag != req_p.etag {
+            fail Error.InvalidPart
+        }
+        let rr = try { chunk.read_blob(this.chunk_config, stored_p.manifest)? } catch {
+            chunk.Error.IoFailed => fail Error.StorageError
+            chunk.Error.InvalidConfig => fail Error.StorageError
+            chunk.Error.NotEnoughStorageNodes => fail Error.StorageError
+            chunk.Error.CorruptLocalBlob => fail Error.StorageError
+            chunk.Error.ReconstructionFailed => fail Error.StorageError
+            chunk.Error.InvalidShardId => fail Error.StorageError
+        }
+        this.rs_repairs_total = this.rs_repairs_total + rr.repaired_count
+        for bi in 0u64..rr.data.len() { combined.push(rr.data[bi]) }
+        md5s.push(stored_p.md5_raw)
+    }
+
+    let comp_etag = sigv4.composite_etag(md5s)
+    let blob_id = this.meta_store.next_id("mpobj")
+    let vid = this.meta_store.next_id("v")
+    let manifest = try { chunk.write_blob(this.chunk_config, blob_id, combined)? } catch {
+        chunk.Error.IoFailed => fail Error.StorageError
+        chunk.Error.InvalidConfig => fail Error.StorageError
+        chunk.Error.NotEnoughStorageNodes => fail Error.StorageError
+        chunk.Error.CorruptLocalBlob => fail Error.StorageError
+        chunk.Error.ReconstructionFailed => fail Error.StorageError
+        chunk.Error.InvalidShardId => fail Error.StorageError
+    }
+    let rec = meta.ObjectRecord {
+        bucket: up.bucket.clone(),
+        key: up.key.clone(),
+        version_id: vid.clone(),
+        is_delete_marker: false,
+        etag: comp_etag.clone(),
+        size: combined.len(),
+        content_type: up.content_type.clone(),
+        cache_control: up.cache_control.clone(),
+        created_epoch_s: now_epoch_s(),
+        user_meta: up.user_meta.clone(),
+        tags: [],
+        manifest,
+    }
+    let replaced = try { this.meta_store.put_object(rec, false)? } catch { e => fail map_meta_err(e) }
+    match replaced {
+        .Some(old_m) => chunk.delete_blob(this.chunk_config, old_m)
+        .None => {}
+    }
+
+    // Clean up temporary part blobs and upload record.
+    for pi in 0u64..up.parts.len() {
+        chunk.delete_blob(this.chunk_config, up.parts[pi].manifest)
+    }
+    let kept: Vec<meta.MultipartUpload> = []
+    for i in 0u64..this.meta_store.uploads.len() {
+        if i != ui { kept.push(this.meta_store.uploads[i].clone()) }
+    }
+    this.meta_store.uploads = kept
+    PutResult { etag: comp_etag, version_id: vid }
+}
+
+pub fn B4Store.abort_multipart(mut this: B4Store, upload_id: str) needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
+    let up = this.meta_store.uploads[ui].clone()
+    for pi in 0u64..up.parts.len() {
+        chunk.delete_blob(this.chunk_config, up.parts[pi].manifest)
+    }
+    let kept: Vec<meta.MultipartUpload> = []
+    for i in 0u64..this.meta_store.uploads.len() {
+        if i != ui { kept.push(this.meta_store.uploads[i].clone()) }
+    }
+    this.meta_store.uploads = kept
+}

@@ -1,0 +1,13 @@
+/// Content-addressed chunk engine & `b4 node` HTTP storage daemon supporting both
+/// local scale-down (1+0 atomic files) and distributed `k+m` (4+2) Reed-Solomon striping
+/// with HRW placement, BLAKE3 bit-rot detection, and online self-healing.
+Package {
+    name: "chunk"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "rs", caps: [] }
+    ]
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Fs, .Net]
+}

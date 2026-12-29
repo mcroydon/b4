@@ -1,0 +1,46 @@
+namespace meta;
+
+test "meta: ListObjectsV2 prefix, delimiter CommonPrefixes, and continuation pagination" {
+    provide { std.sys.Fs.Empty, std.sys.Net.Live } {
+    let st = Store.open("", [])
+    st.create_bucket("photos", 1700000000i64)?
+    let keys: [str; 5] = ["2026/a.jpg", "2026/b.jpg", "2025/c.jpg", "readme.txt", "z.txt"]
+    let empty_m = chunk.BlobManifest { blob_id: "b", original_len: 3u64, data_shards: 1u32, parity_shards: 0u32, locations: [] }
+    for i in 0u64..5u64 {
+        let _ = st.put_object(ObjectRecord {
+            bucket: "photos",
+            key: keys[i].clone(),
+            version_id: "v1",
+            is_delete_marker: false,
+            etag: "abc",
+            size: 10u64,
+            content_type: "application/octet-stream",
+            cache_control: "",
+            created_epoch_s: 1700000000i64,
+            user_meta: [],
+            tags: [],
+            manifest: empty_m.clone(),
+        }, false)?
+    }
+
+    // Delimiter `/` at root folds 2025/ and 2026/ into CommonPrefixes, leaves readme.txt & z.txt!
+    let p1 = st.list_objects(ListQuery { bucket: "photos", prefix: "", delimiter: "/", start_after: "", max_keys: 100u64 })?
+    assert(p1.common_prefixes.len() == 2u64)
+    assert(p1.common_prefixes[0] == "2025/")
+    assert(p1.common_prefixes[1] == "2026/")
+    assert(p1.contents.len() == 2u64)
+    assert(p1.contents[0].key == "readme.txt")
+    assert(!p1.is_truncated)
+
+    // Pagination with max_keys=2 across all 5 objects!
+    let pg1 = st.list_objects(ListQuery { bucket: "photos", prefix: "", delimiter: "", start_after: "", max_keys: 2u64 })?
+    assert(pg1.contents.len() == 2u64)
+    assert(pg1.is_truncated)
+    let pg2 = st.list_objects(ListQuery { bucket: "photos", prefix: "", delimiter: "", start_after: pg1.next_token, max_keys: 2u64 })?
+    assert(pg2.contents.len() == 2u64)
+    assert(pg2.is_truncated)
+    let pg3 = st.list_objects(ListQuery { bucket: "photos", prefix: "", delimiter: "", start_after: pg2.next_token, max_keys: 2u64 })?
+    assert(pg3.contents.len() == 1u64)
+    assert(!pg3.is_truncated)
+    }
+}

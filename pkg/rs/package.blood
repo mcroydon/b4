@@ -1,0 +1,9 @@
+/// Pure-Blood systematic Cauchy `GF(2^8)` Reed-Solomon (`k+m`) erasure coding
+/// with per-shard BLAKE3-128 bit-rot detection and on-the-fly reconstruction.
+Package {
+    name: "rs"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+}

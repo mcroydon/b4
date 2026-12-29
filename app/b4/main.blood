@@ -1,0 +1,179 @@
+/// `b4` — Pure-Blood S3 / Backblaze B2 / Cloudflare R2 Object Store CLI & Daemons.
+///
+/// Subcommands:
+///   b4 server  [--listen 127.0.0.1:9000] [--data ./data] [--access-key ...] [--secret-key ...]
+///              [--nodes host1:p1,host2:p2,...] [--rs 4+2] [--bloodpact h1:p1,...] [--domain s3.local] [--anon]
+///   b4 node    [--listen 127.0.0.1:9101] [--data ./node1] [--name node1]
+///   b4 presign --method GET --host 127.0.0.1:9000 --path /bucket/key --access-key ... --secret-key ... [--expires 3600]
+///   b4 --version
+namespace b4;
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+    let b = std.bytes.of_str(addr)
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col else { return .None }
+    if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
+    let host = std.text.from_utf8_lossy(b[0u64..ci])
+    let ps = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(ps)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if p == 0u64 || p > 65535u64 { return .None }
+    .Some((host, p.to_u16()))
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.trim().is_empty() { return out }
+    let parts = s.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn parse_rs_spec(spec: str) -> (u32, u32) {
+    let parts = spec.split("+")
+    if parts.len() != 2u64 { return (4u32, 2u32) }
+    let k = (try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } => 4u64, std.Overflow { .. } => 4u64 }).to_u32()
+    let m = (try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } => 2u64, std.Overflow { .. } => 2u64 }).to_u32()
+    (if k == 0u32 { 4u32 } else { k }, m)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_ln("b4 ${rs.B4_VERSION} — Pure-Blood S3/R2 Object Store with 4+2 Reed-Solomon & bloodpact Consensus")
+    out_ln("Usage:")
+    out_ln("  b4 server  [--listen 127.0.0.1:9000] [--data ./data] [--access-key AK] [--secret-key SK]")
+    out_ln("             [--nodes n1:p1,...] [--rs 4+2] [--bloodpact bp1:p1,...] [--domain s3.local] [--anon]")
+    out_ln("  b4 node    [--listen 127.0.0.1:9101] [--data ./node1] [--name node1]")
+    out_ln("  b4 presign --host 127.0.0.1:9000 --path /bucket/key --access-key AK --secret-key SK [--expires 3600]")
+    out_ln("  b4 --version")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage()
+        return 0u8
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        out_ln("b4 ${rs.B4_VERSION}")
+        return 0u8
+    }
+
+    let sub = args[0]
+    if sub == "node" {
+        let listen = "127.0.0.1:9101"
+        let data_dir = "./b4_node"
+        let name = "node0"
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--listen" && i + 1u64 < args.len() { listen = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--data" && i + 1u64 < args.len() { data_dir = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+            else { i = i + 1u64 }
+        }
+        let .Some((h, p)) = parse_host_port(listen) else {
+            std.sys.Stdio.eprintln("b4 node: invalid --listen '${listen}'")
+            return 2u8
+        }
+        return try { chunk.run_storage_daemon(h, p, data_dir, name)? } catch {
+            chunk.Error.IoFailed => { std.sys.Stdio.eprintln("b4 node: I/O error"); 1u8 }
+            chunk.Error.InvalidConfig => { std.sys.Stdio.eprintln("b4 node: invalid config"); 2u8 }
+            _ => { std.sys.Stdio.eprintln("b4 node: storage error"); 1u8 }
+        }
+    }
+
+    if sub == "presign" {
+        let method = "GET"
+        let host = "127.0.0.1:9000"
+        let path = "/"
+        let ak = "b4admin"
+        let sk = "b4secret"
+        let reg = "us-east-1"
+        let expires = 3600u64
+        let amz_date = "20261228T220000Z"
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--method" && i + 1u64 < args.len() { method = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--host" && i + 1u64 < args.len() { host = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--path" && i + 1u64 < args.len() { path = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--access-key" && i + 1u64 < args.len() { ak = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--secret-key" && i + 1u64 < args.len() { sk = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--region" && i + 1u64 < args.len() { reg = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--date" && i + 1u64 < args.len() { amz_date = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--expires" && i + 1u64 < args.len() {
+                expires = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 3600u64, std.Overflow { .. } => 3600u64 }
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        }
+        let q = sigv4.build_presigned_query(sigv4.PresignInput {
+            method, host: host.clone(), path: path.clone(), access_key: ak, secret: sk, aws_region: reg, amz_date, expires_s: expires,
+        })
+        out_ln("http://${host}${path}?${q}")
+        return 0u8
+    }
+
+    if sub == "server" {
+        let listen = "127.0.0.1:9000"
+        let data_dir = "./b4_data"
+        let ak = "b4admin"
+        let sk = "b4secret"
+        let reg = "us-east-1"
+        let domain = ""
+        let nodes_csv = ""
+        let bp_csv = ""
+        let rs_spec = "4+2"
+        let anon = false
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--listen" && i + 1u64 < args.len() { listen = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--data" && i + 1u64 < args.len() { data_dir = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--access-key" && i + 1u64 < args.len() { ak = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--secret-key" && i + 1u64 < args.len() { sk = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--region" && i + 1u64 < args.len() { reg = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--domain" && i + 1u64 < args.len() { domain = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--nodes" && i + 1u64 < args.len() { nodes_csv = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--bloodpact" && i + 1u64 < args.len() { bp_csv = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--rs" && i + 1u64 < args.len() { rs_spec = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--anon" { anon = true; i = i + 1u64 }
+            else { i = i + 1u64 }
+        }
+        let .Some((h, p)) = parse_host_port(listen) else {
+            std.sys.Stdio.eprintln("b4 server: invalid --listen '${listen}'")
+            return 2u8
+        }
+        let (k, m) = parse_rs_spec(rs_spec)
+        let cfg = server.Config {
+            bind_host: h,
+            bind_port: p,
+            base_domain: domain,
+            access_key: ak,
+            secret_key: sk,
+            aws_region: reg,
+            allow_anonymous: anon,
+            data_dir,
+            data_shards: k,
+            parity_shards: m,
+            storage_nodes: split_csv(nodes_csv),
+            bloodpact_addrs: split_csv(bp_csv),
+        }
+        return try { server.run(cfg)? } catch {
+            server.RunError { detail } => {
+                std.sys.Stdio.eprintln("b4 server: ${detail}")
+                1u8
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("b4: unknown command '${sub}'")
+    print_usage()
+    2u8
+}

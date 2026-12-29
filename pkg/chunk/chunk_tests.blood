@@ -1,0 +1,20 @@
+namespace chunk;
+
+test "chunk: HRW placement determinism and safe shard ID validation" {
+    let nodes: Vec<str> = [
+        "127.0.0.1:9101", "127.0.0.1:9102", "127.0.0.1:9103",
+        "127.0.0.1:9104", "127.0.0.1:9105", "127.0.0.1:9106",
+        "127.0.0.1:9107", "127.0.0.1:9108",
+    ]
+    let p1 = select_nodes_hrw(nodes, "blob-abcdef0123", 6u64)
+    let p2 = select_nodes_hrw(nodes, "blob-abcdef0123", 6u64)
+    assert(p1.len() == 6u64)
+    for i in 0u64..6u64 {
+        assert(p1[i] == p2[i])
+    }
+
+    assert(is_safe_id("blob_0123-abc.bin"))
+    assert(!is_safe_id("../etc/passwd"))
+    assert(!is_safe_id("a/b"))
+    assert(!is_safe_id(""))
+}

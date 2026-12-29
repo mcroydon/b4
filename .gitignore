@@ -1,0 +1,8 @@
+/target/
+/.blood/
+/.cache/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.tmp

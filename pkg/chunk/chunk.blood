@@ -1,0 +1,627 @@
+/// Local & Distributed `k+m` (4+2) Reed-Solomon Chunk Store + `b4 node` Storage Daemon.
+namespace chunk;
+
+priv const MAX_SHARD_BYTES: u64 = 67_108_864u64 // 64 MiB per shard
+priv const MAX_DAEMON_CONNS: u64 = 128u64
+priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_CONN_BASE: u64 = 100u64
+
+@derive(Copy, Eq)
+pub enum Error {
+    IoFailed
+    InvalidConfig
+    NotEnoughStorageNodes
+    CorruptLocalBlob
+    ReconstructionFailed
+    InvalidShardId
+}
+
+pub struct ShardLocation {
+    pub shard_index: u32
+    pub node_addr: str // "local" or "host:port"
+    pub checksum_lo: u64
+    pub checksum_hi: u64
+}
+
+pub struct BlobManifest {
+    pub blob_id: str
+    pub original_len: u64
+    pub data_shards: u32
+    pub parity_shards: u32
+    pub locations: Vec<ShardLocation>
+}
+
+pub struct Config {
+    pub data_dir: str
+    pub data_shards: u32
+    pub parity_shards: u32
+    pub storage_nodes: Vec<str>
+}
+
+pub struct ReadResult {
+    pub data: Vec<u8>
+    pub repaired_count: u64
+}
+
+/// Validates that a blob/shard ID contains only safe `[a-zA-Z0-9._-]` characters (blocks path traversal).
+pub fn is_safe_id(id: str) -> bool {
+    let b = std.bytes.of_str(id)
+    if b.is_empty() || b.len() > 160u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        if c == 46u8 && i + 1u64 < b.len() && b[i + 1u64] == 46u8 { return false }
+    }
+    true
+}
+
+/// Deterministic Highest Random Weight (HRW) placement selecting `count` storage nodes for `blob_id`.
+pub fn select_nodes_hrw(nodes: Vec<str>, blob_id: str, count: u64) -> Vec<str> {
+    let n = nodes.len()
+    let take = if count < n { count } else { n }
+    let weights: Vec<u64> = Vec.with_capacity(n)
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let h = rs.blake3_128(std.bytes.of_str("${nodes[i]}/${blob_id}"))
+        weights.push(h.lo)
+        idxs.push(i)
+    }
+    let out: Vec<str> = Vec.with_capacity(take)
+    for step in 0u64..take {
+        let best = step
+        for j in (step + 1u64)..n {
+            if weights[j] > weights[best] { best = j }
+        }
+        if best != step {
+            let tw = weights[step]
+            weights[step] = weights[best]
+            weights[best] = tw
+            let ti = idxs[step]
+            idxs[step] = idxs[best]
+            idxs[best] = ti
+        }
+        out.push(nodes[idxs[step]].clone())
+    }
+    out
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let _ = try { std.sys.Fs.create_dir(path)?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists { true } else { fail Error.IoFailed }
+        }
+    }
+}
+
+/// Writes `payload` either to local atomic storage (scale-down) or striped across `k+m` (4+2)
+/// `b4 node` storage daemons via Reed-Solomon erasure coding (scale-up).
+pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    if !is_safe_id(blob_id) { fail Error.InvalidShardId }
+
+    // Scale-down path: no remote storage daemons -> local atomic content-addressed chunk.
+    if config.storage_nodes.is_empty() {
+        ensure_dir(config.data_dir)?
+        let chunks_dir = "${config.data_dir}/chunks"
+        ensure_dir(chunks_dir)?
+        let path = "${chunks_dir}/${blob_id}.blk"
+        let h = rs.blake3_128(payload)
+        try { std.sys.Fs.write_atomic(path, payload)? } catch {
+            std.sys.IoError { .. } => fail Error.IoFailed
+        }
+        return BlobManifest {
+            blob_id: blob_id.clone(),
+            original_len: payload.len(),
+            data_shards: 1u32,
+            parity_shards: 0u32,
+            locations: [ShardLocation {
+                shard_index: 0u32,
+                node_addr: "local",
+                checksum_lo: h.lo,
+                checksum_hi: h.hi,
+            }],
+        }
+    }
+
+    // Scale-up path: Reed-Solomon (k+m) striping across live storage daemons selected by HRW.
+    let k = if config.data_shards == 0u32 { 4u32 } else { config.data_shards }
+    let m = config.parity_shards
+    let total = (k + m).to_u64()
+    if config.storage_nodes.len() < total {
+        fail Error.NotEnoughStorageNodes
+    }
+    let codec = try { rs.Codec.new(k, m)? } catch {
+        rs.Error.InvalidParams => fail Error.InvalidConfig
+        rs.Error.NotEnoughShards => fail Error.InvalidConfig
+        rs.Error.ShardSizeMismatch => fail Error.InvalidConfig
+        rs.Error.SingularMatrix => fail Error.InvalidConfig
+    }
+    let stripe = codec.encode(payload)
+    let targets = select_nodes_hrw(config.storage_nodes, blob_id, total)
+
+    let locations: Vec<ShardLocation> = Vec.with_capacity(total)
+    let written = 0u64
+    for i in 0u64..total {
+        let sh = stripe.shards[i]
+        let sid = "${blob_id}_s${i}"
+        if http_put_shard(targets[i], sid, sh.data) {
+            written = written + 1u64
+        }
+        locations.push(ShardLocation {
+            shard_index: i.to_u32(),
+            node_addr: targets[i].clone(),
+            checksum_lo: sh.checksum.lo,
+            checksum_hi: sh.checksum.hi,
+        })
+    }
+
+    if written < k.to_u64() {
+        fail Error.NotEnoughStorageNodes
+    }
+
+    BlobManifest {
+        blob_id: blob_id.clone(),
+        original_len: payload.len(),
+        data_shards: k,
+        parity_shards: m,
+        locations,
+    }
+}
+
+/// Reads and verifies `manifest` bytes, reconstructing missing or bit-flipped Reed-Solomon
+/// shards on the fly and automatically healing degraded storage daemons!
+pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    if !is_safe_id(manifest.blob_id) { fail Error.InvalidShardId }
+
+    // Scale-down local read + BLAKE3 verification.
+    if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
+        let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
+        let raw = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail Error.IoFailed
+        }
+        let expected = rs.ShardHash { lo: manifest.locations[0].checksum_lo, hi: manifest.locations[0].checksum_hi }
+        if rs.blake3_128(raw) != expected {
+            fail Error.CorruptLocalBlob
+        }
+        return ReadResult { data: raw, repaired_count: 0u64 }
+    }
+
+    // Scale-up distributed RS read with fast-path (data shards only) + parity fallback + online heal!
+    let k = manifest.data_shards
+    let m = manifest.parity_shards
+    let total = manifest.locations.len()
+    let codec = try { rs.Codec.new(k, m)? } catch {
+        rs.Error.InvalidParams => fail Error.InvalidConfig
+        rs.Error.NotEnoughShards => fail Error.InvalidConfig
+        rs.Error.ShardSizeMismatch => fail Error.InvalidConfig
+        rs.Error.SingularMatrix => fail Error.InvalidConfig
+    }
+
+    let candidates: Vec<Option<rs.Shard>> = Vec.with_capacity(total)
+    for _ in 0u64..total { candidates.push(.None) }
+
+    // Step 1: Fetch systematic data shards 0..k first.
+    let intact_data = 0u64
+    for i in 0u64..k.to_u64() {
+        let loc = manifest.locations[i]
+        let sid = "${manifest.blob_id}_s${i}"
+        match http_get_shard(loc.node_addr, sid) {
+            .Some(bytes) => {
+                let sh = rs.Shard {
+                    index: i.to_u32(),
+                    checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                    data: bytes,
+                }
+                if sh.verify() {
+                    intact_data = intact_data + 1u64
+                    candidates[i] = .Some(sh)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Step 2: If all k systematic data shards are intact, reassemble immediately with zero parity reads!
+    if intact_data == k.to_u64() {
+        let dec = try { codec.decode(candidates, manifest.original_len)? } catch {
+            rs.Error.InvalidParams => fail Error.ReconstructionFailed
+            rs.Error.NotEnoughShards => fail Error.ReconstructionFailed
+            rs.Error.ShardSizeMismatch => fail Error.ReconstructionFailed
+            rs.Error.SingularMatrix => fail Error.ReconstructionFailed
+        }
+        return ReadResult { data: dec.data, repaired_count: 0u64 }
+    }
+
+    // Step 3: Degraded read (missing or bit-flipped data shard!) -> fetch parity shards k..total!
+    for i in k.to_u64()..total {
+        let loc = manifest.locations[i]
+        let sid = "${manifest.blob_id}_s${i}"
+        match http_get_shard(loc.node_addr, sid) {
+            .Some(bytes) => {
+                let sh = rs.Shard {
+                    index: i.to_u32(),
+                    checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                    data: bytes,
+                }
+                if sh.verify() {
+                    candidates[i] = .Some(sh)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let dec = try { codec.decode(candidates, manifest.original_len)? } catch {
+        rs.Error.InvalidParams => fail Error.ReconstructionFailed
+        rs.Error.NotEnoughShards => fail Error.ReconstructionFailed
+        rs.Error.ShardSizeMismatch => fail Error.ReconstructionFailed
+        rs.Error.SingularMatrix => fail Error.ReconstructionFailed
+    }
+
+    // Step 4: Online background-style repair: push reconstructed shards back to their storage daemons!
+    let healed = 0u64
+    for ri in 0u64..dec.repaired_shards.len() {
+        let rsh = dec.repaired_shards[ri]
+        let idx = rsh.index.to_u64()
+        if idx < manifest.locations.len() {
+            let sid = "${manifest.blob_id}_s${idx}"
+            if http_put_shard(manifest.locations[idx].node_addr, sid, rsh.data) {
+                healed = healed + 1u64
+            }
+        }
+    }
+
+    ReadResult { data: dec.data, repaired_count: healed }
+}
+
+/// Deletes a blob's local file or distributed shards (best-effort across storage daemons).
+pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Fs, std.sys.Net } {
+    if !is_safe_id(manifest.blob_id) { return }
+    if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
+        let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    for i in 0u64..manifest.locations.len() {
+        let sid = "${manifest.blob_id}_s${i}"
+        let _ = http_delete_shard(manifest.locations[i].node_addr, sid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Internal HTTP/1.1 Shard Client (for `b4 gateway` -> `b4 node` daemons)
+// ---------------------------------------------------------------------------
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+    let b = std.bytes.of_str(addr)
+    let colon: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = colon else { return .None }
+    if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
+    let host = std.text.from_utf8_lossy(b[0u64..ci])
+    let port_s = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(port_s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if p == 0u64 || p > 65535u64 { return .None }
+    .Some((host, p.to_u16()))
+}
+
+priv fn http_exchange(addr_str: str, method: str, path: str, body: [u8]) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
+    let .Some((host, port)) = parse_host_port(addr_str) else { return .None }
+    let saddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    let fd = try { std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }))? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${addr_str}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let hb = std.bytes.of_str(head)
+    let sent_ok = try {
+        std.sys.Net.send(fd, hb)?
+        if !body.is_empty() {
+            std.sys.Net.send(fd, body)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent_ok { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 { break }
+        if rx.len() > MAX_SHARD_BYTES + 4096u64 { return .None }
+    }
+    let view = rx.view_of()
+    let .Some(hend) = find_crlf2(view) else { return .None }
+    let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+    let lines = hstr.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .None }
+    let code = (try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }).to_u16()
+    let resp_body: Vec<u8> = Vec.with_capacity(view.len() - hend)
+    for i in hend..view.len() { resp_body.push(view[i]) }
+    .Some((code, resp_body))
+}
+
+priv fn http_put_shard(node_addr: str, sid: str, data: [u8]) -> bool needs { std.sys.Net } {
+    match http_exchange(node_addr, "PUT", "/v1/shard/${sid}", data) {
+        .Some((code, _)) => code == 200u16 || code == 201u16
+        .None => false
+    }
+}
+
+priv fn http_get_shard(node_addr: str, sid: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let empty: [u8; 0] = []
+    match http_exchange(node_addr, "GET", "/v1/shard/${sid}", empty) {
+        .Some((code, body)) => if code == 200u16 { .Some(body) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn http_delete_shard(node_addr: str, sid: str) -> bool needs { std.sys.Net } {
+    let empty: [u8; 0] = []
+    match http_exchange(node_addr, "DELETE", "/v1/shard/${sid}", empty) {
+        .Some((code, _)) => code == 200u16 || code == 204u16 || code == 404u16
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `b4 node` Storage Daemon Server (Non-Blocking std.sys.Poll)
+// ---------------------------------------------------------------------------
+
+priv struct DaemonSlot {
+    alive: bool
+    raw_fd: i32
+    rx: std.bytes.Bytes
+}
+
+priv fn DaemonSlot.empty() -> DaemonSlot {
+    DaemonSlot { alive: false, raw_fd: -1i32, rx: std.bytes.Bytes.new() }
+}
+
+priv fn close_dslot(mut slots: Vec<DaemonSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !slots[idx].alive { return }
+    let rfd = slots[idx].raw_fd
+    slots[idx].alive = false
+    slots[idx].raw_fd = -1i32
+    slots[idx].rx.clear()
+    if rfd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poll, rfd)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    }
+}
+
+priv fn send_raw_resp(raw_fd: i32, status: str, content_type: str, body: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let head = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nServer: b4-node/${rs.B4_VERSION}\r\n\r\n"
+    let hb = std.bytes.of_str(head)
+    let f = std.os.from_raw(raw_fd)
+    let h_off = 0u64
+    let b_off = 0u64
+    let retries = 0u32
+    while h_off < hb.len() || b_off < body.len() {
+        let sent = try {
+            std.sys.Net.send_vectored2(f, hb[h_off..hb.len()], body[b_off..body.len()])?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock && retries < 200u32 {
+                    retries = retries + 1u32
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                break
+            }
+        }
+        if sent == 0u64 { break }
+        retries = 0u32
+        let h_rem = hb.len() - h_off
+        if sent <= h_rem {
+            h_off = h_off + sent
+        } else {
+            h_off = hb.len()
+            b_off = b_off + (sent - h_rem)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Runs a standalone `b4 node` storage daemon serving raw RS shards over HTTP/1.1.
+pub fn run_storage_daemon(
+    bind_host: str,
+    bind_port: u16,
+    data_dir: str,
+    node_name: str,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    ensure_dir(data_dir)?
+    let shards_dir = "${data_dir}/shards"
+    ensure_dir(shards_dir)?
+
+    let addr = try { std.sys.SocketAddr.parse_ip(bind_host, bind_port)? } catch {
+        std.Malformed { .. } => fail Error.InvalidConfig
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None })?
+    } catch {
+        std.sys.IoError { .. } => fail Error.IoFailed
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let poll = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.IoFailed
+        }
+    }
+    let raw_l = std.os.into_raw(move listener)
+    let _ = try { std.sys.Poll.register(mut poll, raw_l, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+
+    let slots: Vec<DaemonSlot> = Vec.with_capacity(MAX_DAEMON_CONNS)
+    for _ in 0u64..MAX_DAEMON_CONNS { slots.push(DaemonSlot.empty()) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    let shards_stored = 0u64
+
+    while true {
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        for ei in 0u64..events.len() {
+            let tok = events[ei].token.raw
+            if tok == TOKEN_LISTENER {
+                let lf = std.os.from_raw(raw_l)
+                while true {
+                    let cfd = try { std.sys.Net.accept_nonblocking(lf)? } catch { std.sys.IoError { .. } => break }
+                    let rfd = std.os.into_raw(move cfd)
+                    let placed = for si in 0u64..MAX_DAEMON_CONNS {
+                        if !slots[si].alive {
+                            slots[si].alive = true
+                            slots[si].raw_fd = rfd
+                            slots[si].rx.clear()
+                            let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !placed { std.sys.Net.close_quiet(std.os.from_raw(rfd)) }
+                }
+                let _ = std.os.into_raw(move lf)
+            } else if tok >= TOKEN_CONN_BASE && tok < TOKEN_CONN_BASE + MAX_DAEMON_CONNS {
+                let si = tok - TOKEN_CONN_BASE
+                if slots[si].alive {
+                    let cf = std.os.from_raw(slots[si].raw_fd)
+                    let closed = false
+                    while true {
+                        let n = try { std.sys.Net.recv(cf, mut slots[si].rx)? } catch {
+                            std.sys.IoError { kind, .. } => {
+                                if kind != .WouldBlock { closed = true }
+                                break
+                            }
+                        }
+                        if n == 0u64 { closed = true; break }
+                        if slots[si].rx.len() > MAX_SHARD_BYTES + 4096u64 { closed = true; break }
+                    }
+                    let _ = std.os.into_raw(move cf)
+
+                    let view = slots[si].rx.view_of()
+                    match find_crlf2(view) {
+                        .Some(hend) => {
+                            let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+                            let clen = parse_clen(hstr)
+                            if view.len() >= hend + clen {
+                                let lines = hstr.split("\r\n")
+                                let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+                                if parts.len() >= 2u64 {
+                                    let method = parts[0]
+                                    let path = parts[1]
+                                    if path == "/health" {
+                                        let j = std.bytes.of_str("{\"ok\":true,\"node\":\"${node_name}\",\"shards_written\":${shards_stored}}\n")
+                                        send_raw_resp(slots[si].raw_fd, "200 OK", "application/json", j)
+                                    } else if path.starts_with("/v1/shard/") {
+                                        let pb = std.bytes.of_str(path)
+                                        let sid = std.text.from_utf8_lossy(pb[10u64..pb.len()])
+                                        if !is_safe_id(sid) {
+                                            send_raw_resp(slots[si].raw_fd, "400 Bad Request", "text/plain", std.bytes.of_str("bad shard id\n"))
+                                        } else {
+                                            let spath = "${shards_dir}/${sid}.shd"
+                                            if method == "PUT" {
+                                                let ok = try { std.sys.Fs.write_atomic(spath, view[hend..(hend + clen)])?; true } catch { std.sys.IoError { .. } => false }
+                                                if ok {
+                                                    shards_stored = shards_stored + 1u64
+                                                    send_raw_resp(slots[si].raw_fd, "200 OK", "text/plain", std.bytes.of_str("ok\n"))
+                                                } else {
+                                                    send_raw_resp(slots[si].raw_fd, "500 Internal Server Error", "text/plain", std.bytes.of_str("io error\n"))
+                                                }
+                                            } else if method == "GET" {
+                                                let loaded: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(spath)?) } catch { std.sys.IoError { .. } => .None }
+                                                match loaded {
+                                                    .Some(data) => send_raw_resp(slots[si].raw_fd, "200 OK", "application/octet-stream", data)
+                                                    .None => send_raw_resp(slots[si].raw_fd, "404 Not Found", "text/plain", std.bytes.of_str("not found\n"))
+                                                }
+                                            } else if method == "DELETE" {
+                                                let _ = try { std.sys.Fs.remove(spath)?; true } catch { std.sys.IoError { .. } => false }
+                                                send_raw_resp(slots[si].raw_fd, "204 No Content", "text/plain", [])
+                                            } else {
+                                                send_raw_resp(slots[si].raw_fd, "405 Method Not Allowed", "text/plain", [])
+                                            }
+                                        }
+                                    } else {
+                                        send_raw_resp(slots[si].raw_fd, "404 Not Found", "text/plain", [])
+                                    }
+                                }
+                                close_dslot(mut slots, mut poll, si)
+                            } else if closed {
+                                close_dslot(mut slots, mut poll, si)
+                            }
+                        }
+                        .None => {
+                            if closed { close_dslot(mut slots, mut poll, si) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn find_crlf2(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn parse_clen(hstr: str) -> u64 {
+    let lines = hstr.split("\r\n")
+    for i in 1u64..lines.len() {
+        let lb = std.bytes.of_str(lines[i])
+        let col: Option<u64> = for k in 0u64..lb.len() {
+            if lb[k] == 58u8 { break .Some(k) }
+        } else {
+            .None
+        }
+        match col {
+            .Some(ci) => {
+                let k = ascii_lower(std.text.from_utf8_lossy(lb[0u64..ci]).trim())
+                if k == "content-length" {
+                    let v = std.text.from_utf8_lossy(lb[(ci + 1u64)..lb.len()]).trim()
+                    return try { std.num.parse_u64(v)? } catch {
+                        std.Malformed { .. } => 0u64
+                        std.Overflow { .. } => 0u64
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    0u64
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}

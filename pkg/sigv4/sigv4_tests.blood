@@ -1,0 +1,73 @@
+namespace sigv4;
+
+test "sigv4: official AWS S3 GET Object SigV4 test vector" {
+    // Official AWS Documentation "Example: GET Object" (docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html)
+    let auth = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    let hdrs: Vec<HeaderKV> = [
+        HeaderKV { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+        HeaderKV { name: "Range", value: "bytes=0-9" },
+        HeaderKV { name: "x-amz-content-sha256", value: EMPTY_SHA256_HEX },
+        HeaderKV { name: "x-amz-date", value: "20130524T000000Z" },
+    ]
+    let parsed = verify_header_request(HeaderVerifyInput {
+        auth_header: auth,
+        method: "GET",
+        path: "/test.txt",
+        query: "",
+        headers: hdrs,
+        amz_date: "20130524T000000Z",
+        payload_hash: EMPTY_SHA256_HEX,
+        secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    })?
+    assert(parsed.access_key == "AKIAIOSFODNN7EXAMPLE")
+    assert(parsed.aws_region == "us-east-1")
+}
+
+test "sigv4: official AWS S3 Presigned URL test vector and expiration enforcement" {
+    // Official AWS Documentation "Example: GET Object Presigned URL"
+    let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    let hdrs: Vec<HeaderKV> = [HeaderKV { name: "host", value: "examplebucket.s3.amazonaws.com" }]
+    // Valid at 2013-05-24T00:01:00Z (1369353660)
+    let p = verify_presigned_request("GET", "/test.txt", q, hdrs, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", 1369353660i64)?
+    assert(p.access_key == "AKIAIOSFODNN7EXAMPLE")
+
+    // Expired at 2013-05-25T00:01:00Z (1369440060)
+    let expired = false
+    let _ = try {
+        verify_presigned_request("GET", "/test.txt", q, hdrs, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", 1369440060i64)?
+        true
+    } catch {
+        Error.ExpiredPresignedUrl => { expired = true; false }
+        Error.MalformedAuthHeader => false
+        Error.UnsupportedAlgorithm => false
+        Error.MissingParameter => false
+        Error.SignatureMismatch => false
+        Error.MalformedAwsChunked => false
+    }
+    assert(expired)
+
+    // Round-trip our own build_presigned_query!
+    let gen_q = build_presigned_query(PresignInput {
+        method: "GET",
+        host: "127.0.0.1:9000",
+        path: "/photos/cat.jpg",
+        access_key: "B4ADMIN",
+        secret: "supersecret",
+        aws_region: "us-east-1",
+        amz_date: "20261228T220000Z",
+        expires_s: 3600u64,
+    })
+    let p2 = verify_presigned_request("GET", "/photos/cat.jpg", gen_q, [HeaderKV { name: "host", value: "127.0.0.1:9000" }], "supersecret", 0i64)?
+    assert(p2.access_key == "B4ADMIN")
+}
+
+test "sigv4: aws-chunked streaming payload decoder and MD5/composite ETag" {
+    let chunked = std.bytes.of_str("5;chunk-signature=aaaa\r\nhello\r\n6;chunk-signature=bbbb\r\n world\r\n0;chunk-signature=cccc\r\n\r\n")
+    let decoded = decode_aws_chunked_payload(chunked)?
+    assert(std.text.from_utf8_lossy(decoded) == "hello world")
+    assert(md5_hex(decoded) == "5eb63bbbe01eeed093cb22bb8f5acdc3")
+    assert(md5_base64(decoded) == "XrY7u+Ae7tCTyyK7j1rNww==")
+
+    let comp = composite_etag([md5_raw(std.bytes.of_str("part1")), md5_raw(std.bytes.of_str("part2"))])
+    assert(comp.ends_with("-2"))
+}

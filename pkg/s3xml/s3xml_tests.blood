@@ -1,0 +1,46 @@
+namespace s3xml;
+
+test "s3xml: virtual-hosted and path-style routing + bucket validation" {
+    let (b1, k1) = route_s3_target("127.0.0.1:9000", "/photos/2026/cat.jpg", "s3.local")
+    assert(b1 == "photos" && k1 == "2026/cat.jpg")
+
+    let (b2, k2) = route_s3_target("photos.s3.local:9000", "/2026/cat.jpg", "s3.local")
+    assert(b2 == "photos" && k2 == "2026/cat.jpg")
+
+    let (b3, k3) = route_s3_target("127.0.0.1:9000", "/", "")
+    assert(b3 == "" && k3 == "")
+
+    assert(is_valid_bucket_name("my-b4-bucket.1"))
+    assert(!is_valid_bucket_name("ab"))
+    assert(!is_valid_bucket_name("UpperCase"))
+    assert(!is_valid_bucket_name("bad..dots"))
+}
+
+test "s3xml: byte-Range parsing and conditional headers" {
+    assert(parse_byte_range("bytes=0-9", 100u64) == .Satisfiable { start: 0u64, end_incl: 9u64 })
+    assert(parse_byte_range("bytes=90-500", 100u64) == .Satisfiable { start: 90u64, end_incl: 99u64 })
+    assert(parse_byte_range("bytes=50-", 100u64) == .Satisfiable { start: 50u64, end_incl: 99u64 })
+    assert(parse_byte_range("bytes=-10", 100u64) == .Satisfiable { start: 90u64, end_incl: 99u64 })
+    assert(parse_byte_range("bytes=100-110", 100u64) == .Unsatisfiable)
+
+    assert(eval_conditionals("\"abc\"", "", "abc") == .Proceed)
+    assert(eval_conditionals("\"wrong\"", "", "abc") == .PreconditionFailed412)
+    assert(eval_conditionals("", "\"abc\"", "abc") == .NotModified304)
+}
+
+test "s3xml: XML parsing for CompleteMultipartUpload, DeleteObjects, Tagging & UTC dates" {
+    let cmp_xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;aaa&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"bbb\"</ETag></Part></CompleteMultipartUpload>"
+    let parts = parse_complete_multipart(cmp_xml)
+    assert(parts.len() == 2u64)
+    assert(parts[0].part_number == 1u32 && parts[0].etag == "aaa")
+    assert(parts[1].part_number == 2u32 && parts[1].etag == "bbb")
+
+    let del_xml = "<Delete><Object><Key>a&amp;b.txt</Key></Object><Object><Key>c.txt</Key><VersionId>v1</VersionId></Object></Delete>"
+    let dels = parse_delete_objects(del_xml)
+    assert(dels.len() == 2u64)
+    assert(dels[0].key == "a&b.txt")
+    assert(dels[1].key == "c.txt" && dels[1].version_id == "v1")
+
+    assert(format_iso8601_utc(0i64) == "1970-01-01T00:00:00.000Z")
+    assert(format_http_date(0i64) == "Thu, 01 Jan 1970 00:00:00 GMT")
+}

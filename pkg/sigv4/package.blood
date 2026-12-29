@@ -1,0 +1,9 @@
+/// Pure-Blood AWS Signature Version 4 (`AWS4-HMAC-SHA256`) verifier & signer,
+/// Presigned URLs, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` chunk decoder, and S3 MD5/ETag helpers.
+Package {
+    name: "sigv4"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+}

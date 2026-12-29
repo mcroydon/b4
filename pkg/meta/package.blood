@@ -1,0 +1,14 @@
+/// S3/R2 metadata store for `b4` supporting atomic local durability (`b4.meta`)
+/// and distributed `bloodpact` Multi-VSR + PAR coordination.
+Package {
+    name: "meta"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "rs", caps: [] }
+        Dep { name: "s3xml", caps: [] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net] }
+    ]
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Fs, .Net]
+}

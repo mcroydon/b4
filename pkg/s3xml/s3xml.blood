@@ -1,0 +1,541 @@
+/// Zero-trap S3 XML codecs, AWS error responses, byte-Range parser, conditional header engine,
+/// virtual-hosted/path-style router, and RFC 7231 / ISO-8601 UTC date formatting (`caps: []`).
+namespace s3xml;
+
+pub const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+pub struct BucketSummary {
+    pub name: str
+    pub creation_iso: str
+}
+
+pub struct ObjectSummary {
+    pub key: str
+    pub last_modified_iso: str
+    pub etag: str
+    pub size: u64
+}
+
+pub struct PartSummary {
+    pub part_number: u32
+    pub last_modified_iso: str
+    pub etag: str
+    pub size: u64
+}
+
+pub struct TagKV {
+    pub key: str
+    pub value: str
+}
+
+pub struct DeleteTarget {
+    pub key: str
+    pub version_id: str
+}
+
+pub struct CompletePart {
+    pub part_number: u32
+    pub etag: str
+}
+
+@derive(Copy, Eq)
+pub enum RangeResult {
+    None
+    Satisfiable { start: u64, end_incl: u64 }
+    Unsatisfiable
+}
+
+@derive(Copy, Eq)
+pub enum CondOutcome {
+    Proceed
+    NotModified304
+    PreconditionFailed412
+}
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XML injection.
+pub fn xml_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 16u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 38u8 {
+            push_lit(mut out, "&amp;")
+        } else if c == 60u8 {
+            push_lit(mut out, "&lt;")
+        } else if c == 62u8 {
+            push_lit(mut out, "&gt;")
+        } else if c == 34u8 {
+            push_lit(mut out, "&quot;")
+        } else if c == 39u8 {
+            push_lit(mut out, "&apos;")
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Unescapes standard XML entities in element text.
+pub fn xml_unescape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 38u8 {
+            if slice_starts_with(b, i, "&amp;") {
+                out.push(38u8)
+                i = i + 5u64
+                continue
+            } else if slice_starts_with(b, i, "&lt;") {
+                out.push(60u8)
+                i = i + 4u64
+                continue
+            } else if slice_starts_with(b, i, "&gt;") {
+                out.push(62u8)
+                i = i + 4u64
+                continue
+            } else if slice_starts_with(b, i, "&quot;") {
+                out.push(34u8)
+                i = i + 6u64
+                continue
+            } else if slice_starts_with(b, i, "&apos;") {
+                out.push(39u8)
+                i = i + 6u64
+                continue
+            }
+        }
+        out.push(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Extracts all inner text values of `<tag>...</tag>` elements in order (zero-trap).
+pub fn extract_tag_values(xml: str, tag: str) -> Vec<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let xb = std.bytes.of_str(xml)
+    let ob = std.bytes.of_str(open)
+    let cb = std.bytes.of_str(close)
+    let out: Vec<str> = []
+    let pos = 0u64
+    while pos + ob.len() <= xb.len() {
+        let found_open: Option<u64> = for i in pos..(xb.len() - ob.len() + 1u64) {
+            if slice_eq(xb, i, ob) { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(s) = found_open else { break }
+        let val_start = s + ob.len()
+        if val_start + cb.len() > xb.len() { break }
+        let found_close: Option<u64> = for i in val_start..(xb.len() - cb.len() + 1u64) {
+            if slice_eq(xb, i, cb) { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(e) = found_close else { break }
+        out.push(xml_unescape(std.text.from_utf8_lossy(xb[val_start..e])))
+        pos = e + cb.len()
+    }
+    out
+}
+
+/// Parses S3 `CompleteMultipartUpload` XML into ordered `(part_number, etag)` pairs.
+pub fn parse_complete_multipart(xml: str) -> Vec<CompletePart> {
+    let part_blocks = extract_tag_values(xml, "Part")
+    let out: Vec<CompletePart> = []
+    for i in 0u64..part_blocks.len() {
+        let pnums = extract_tag_values(part_blocks[i], "PartNumber")
+        let etags = extract_tag_values(part_blocks[i], "ETag")
+        if !pnums.is_empty() && !etags.is_empty() {
+            let pn = (try { std.num.parse_u64(pnums[0].trim())? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }).to_u32()
+            let clean_etag = strip_quotes(etags[0].trim())
+            if pn > 0u32 {
+                out.push(CompletePart { part_number: pn, etag: clean_etag })
+            }
+        }
+    }
+    out
+}
+
+/// Parses S3 `DeleteObjects` batch XML into `DeleteTarget` entries.
+pub fn parse_delete_objects(xml: str) -> Vec<DeleteTarget> {
+    let objs = extract_tag_values(xml, "Object")
+    let out: Vec<DeleteTarget> = []
+    for i in 0u64..objs.len() {
+        let ks = extract_tag_values(objs[i], "Key")
+        let vs = extract_tag_values(objs[i], "VersionId")
+        if !ks.is_empty() {
+            let vid = if !vs.is_empty() { vs[0].clone() } else { "" }
+            out.push(DeleteTarget { key: ks[0].clone(), version_id: vid })
+        }
+    }
+    out
+}
+
+/// Parses S3 `PutObjectTagging` XML into `TagKV` entries.
+pub fn parse_tagging(xml: str) -> Vec<TagKV> {
+    let blocks = extract_tag_values(xml, "Tag")
+    let out: Vec<TagKV> = []
+    for i in 0u64..blocks.len() {
+        let ks = extract_tag_values(blocks[i], "Key")
+        let vs = extract_tag_values(blocks[i], "Value")
+        if !ks.is_empty() {
+            let v = if !vs.is_empty() { vs[0].clone() } else { "" }
+            out.push(TagKV { key: ks[0].clone(), value: v })
+        }
+    }
+    out
+}
+
+pub struct ErrorInfo {
+    pub code: str
+    pub message: str
+    pub resource: str
+    pub request_id: str
+}
+
+/// Exact AWS S3 XML Error response body.
+pub fn error_xml(e: ErrorInfo) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>${xml_escape(e.code)}</Code><Message>${xml_escape(e.message)}</Message><Resource>${xml_escape(e.resource)}</Resource><RequestId>${xml_escape(e.request_id)}</RequestId></Error>\n"
+}
+
+/// Serializes `ListBuckets` XML response.
+pub fn list_buckets_xml(owner: str, buckets: Vec<BucketSummary>) -> str {
+    let items = ""
+    for i in 0u64..buckets.len() {
+        items = "${items}<Bucket><Name>${xml_escape(buckets[i].name)}</Name><CreationDate>${xml_escape(buckets[i].creation_iso)}</CreationDate></Bucket>"
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult xmlns=\"${S3_XMLNS}\"><Owner><ID>${xml_escape(owner)}</ID><DisplayName>${xml_escape(owner)}</DisplayName></Owner><Buckets>${items}</Buckets></ListAllMyBucketsResult>\n"
+}
+
+pub struct ListObjectsV2Params {
+    pub bucket: str
+    pub prefix: str
+    pub delimiter: str
+    pub max_keys: u64
+    pub is_truncated: bool
+    pub continuation_token: str
+    pub next_continuation_token: str
+    pub contents: Vec<ObjectSummary>
+    pub common_prefixes: Vec<str>
+}
+
+/// Serializes `ListObjectsV2` XML response.
+pub fn list_objects_v2_xml(p: ListObjectsV2Params) -> str {
+    let key_count = p.contents.len() + p.common_prefixes.len()
+    let trunc = if p.is_truncated { "true" } else { "false" }
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"${S3_XMLNS}\"><Name>${xml_escape(p.bucket)}</Name><Prefix>${xml_escape(p.prefix)}</Prefix><KeyCount>${key_count}</KeyCount><MaxKeys>${p.max_keys}</MaxKeys><IsTruncated>${trunc}</IsTruncated>"
+    if !p.delimiter.is_empty() {
+        body = "${body}<Delimiter>${xml_escape(p.delimiter)}</Delimiter>"
+    }
+    if !p.continuation_token.is_empty() {
+        body = "${body}<ContinuationToken>${xml_escape(p.continuation_token)}</ContinuationToken>"
+    }
+    if p.is_truncated && !p.next_continuation_token.is_empty() {
+        body = "${body}<NextContinuationToken>${xml_escape(p.next_continuation_token)}</NextContinuationToken>"
+    }
+    for i in 0u64..p.contents.len() {
+        let o = p.contents[i]
+        body = "${body}<Contents><Key>${xml_escape(o.key)}</Key><LastModified>${xml_escape(o.last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(o.etag)}&quot;</ETag><Size>${o.size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+    }
+    for i in 0u64..p.common_prefixes.len() {
+        body = "${body}<CommonPrefixes><Prefix>${xml_escape(p.common_prefixes[i])}</Prefix></CommonPrefixes>"
+    }
+    "${body}</ListBucketResult>\n"
+}
+
+/// Serializes `ListObjects` (v1) XML response.
+pub fn list_objects_v1_xml(p: ListObjectsV2Params, marker: str) -> str {
+    let trunc = if p.is_truncated { "true" } else { "false" }
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"${S3_XMLNS}\"><Name>${xml_escape(p.bucket)}</Name><Prefix>${xml_escape(p.prefix)}</Prefix><Marker>${xml_escape(marker)}</Marker><MaxKeys>${p.max_keys}</MaxKeys><IsTruncated>${trunc}</IsTruncated>"
+    if !p.delimiter.is_empty() {
+        body = "${body}<Delimiter>${xml_escape(p.delimiter)}</Delimiter>"
+    }
+    if p.is_truncated && !p.next_continuation_token.is_empty() {
+        body = "${body}<NextMarker>${xml_escape(p.next_continuation_token)}</NextMarker>"
+    }
+    for i in 0u64..p.contents.len() {
+        let o = p.contents[i]
+        body = "${body}<Contents><Key>${xml_escape(o.key)}</Key><LastModified>${xml_escape(o.last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(o.etag)}&quot;</ETag><Size>${o.size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+    }
+    for i in 0u64..p.common_prefixes.len() {
+        body = "${body}<CommonPrefixes><Prefix>${xml_escape(p.common_prefixes[i])}</Prefix></CommonPrefixes>"
+    }
+    "${body}</ListBucketResult>\n"
+}
+
+pub fn copy_object_result_xml(etag: str, last_modified_iso: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult xmlns=\"${S3_XMLNS}\"><LastModified>${xml_escape(last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(etag)}&quot;</ETag></CopyObjectResult>\n"
+}
+
+pub fn initiate_multipart_xml(bucket: str, key: str, upload_id: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<InitiateMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Bucket>${xml_escape(bucket)}</Bucket><Key>${xml_escape(key)}</Key><UploadId>${xml_escape(upload_id)}</UploadId></InitiateMultipartUploadResult>\n"
+}
+
+pub struct CompleteMultipartInfo {
+    pub location: str
+    pub bucket: str
+    pub key: str
+    pub etag: str
+}
+
+pub fn complete_multipart_xml(c: CompleteMultipartInfo) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Location>${xml_escape(c.location)}</Location><Bucket>${xml_escape(c.bucket)}</Bucket><Key>${xml_escape(c.key)}</Key><ETag>&quot;${xml_escape(c.etag)}&quot;</ETag></CompleteMultipartUploadResult>\n"
+}
+
+pub fn list_parts_xml(bucket: str, key: str, upload_id: str, parts: Vec<PartSummary>) -> str {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListPartsResult xmlns=\"${S3_XMLNS}\"><Bucket>${xml_escape(bucket)}</Bucket><Key>${xml_escape(key)}</Key><UploadId>${xml_escape(upload_id)}</UploadId><StorageClass>STANDARD</StorageClass><IsTruncated>false</IsTruncated>"
+    for i in 0u64..parts.len() {
+        let pt = parts[i]
+        body = "${body}<Part><PartNumber>${pt.part_number}</PartNumber><LastModified>${xml_escape(pt.last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(pt.etag)}&quot;</ETag><Size>${pt.size}</Size></Part>"
+    }
+    "${body}</ListPartsResult>\n"
+}
+
+pub fn delete_objects_result_xml(deleted_keys: Vec<str>) -> str {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult xmlns=\"${S3_XMLNS}\">"
+    for i in 0u64..deleted_keys.len() {
+        body = "${body}<Deleted><Key>${xml_escape(deleted_keys[i])}</Key></Deleted>"
+    }
+    "${body}</DeleteResult>\n"
+}
+
+pub fn tagging_xml(tags: Vec<TagKV>) -> str {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"${S3_XMLNS}\"><TagSet>"
+    for i in 0u64..tags.len() {
+        body = "${body}<Tag><Key>${xml_escape(tags[i].key)}</Key><Value>${xml_escape(tags[i].value)}</Value></Tag>"
+    }
+    "${body}</TagSet></Tagging>\n"
+}
+
+pub fn versioning_xml(status: str) -> str {
+    if status.is_empty() {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration xmlns=\"${S3_XMLNS}\"/>\n"
+    } else {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration xmlns=\"${S3_XMLNS}\"><Status>${xml_escape(status)}</Status></VersioningConfiguration>\n"
+    }
+}
+
+/// Routes both virtual-hosted-style (`bucket.s3.example.com/key`) and path-style (`/bucket/key`).
+/// Returns `(bucket, key)` (empty bucket means service-level `ListBuckets`).
+pub fn route_s3_target(host_header: str, path: str, base_domain: str) -> (str, str) {
+    // Strip port from Host header.
+    let hb = std.bytes.of_str(host_header)
+    let host_no_port = host_header.clone()
+    for i in 0u64..hb.len() {
+        if hb[i] == 58u8 {
+            host_no_port = std.text.from_utf8_lossy(hb[0u64..i])
+            break
+        }
+    }
+
+    // Virtual-hosted-style check: `<bucket>.<base_domain>`
+    if !base_domain.is_empty() {
+        let suffix = ".${base_domain}"
+        if host_no_port.ends_with(suffix) && host_no_port.len() > suffix.len() {
+            let hnb = std.bytes.of_str(host_no_port)
+            let blen = hnb.len() - std.bytes.of_str(suffix).len()
+            let bucket = std.text.from_utf8_lossy(hnb[0u64..blen])
+            let key = trim_leading_slash(path)
+            return (bucket, key)
+        }
+    }
+
+    // Path-style routing: `/` -> ("", ""), `/bucket` -> ("bucket", ""), `/bucket/key` -> ("bucket", "key")
+    let clean = trim_leading_slash(path)
+    if clean.is_empty() {
+        return ("", "")
+    }
+    let cb = std.bytes.of_str(clean)
+    for i in 0u64..cb.len() {
+        if cb[i] == 47u8 {
+            let bucket = std.text.from_utf8_lossy(cb[0u64..i])
+            let key = if i + 1u64 < cb.len() {
+                std.text.from_utf8_lossy(cb[(i + 1u64)..cb.len()])
+            } else {
+                ""
+            }
+            return (bucket, key)
+        }
+    }
+    (clean, "")
+}
+
+/// Validates S3 bucket naming rules (RFC-style DNS label: 3..=63 chars, `[a-z0-9.-]`).
+pub fn is_valid_bucket_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() < 3u64 || b.len() > 63u64 { return false }
+    let first = b[0]
+    let last = b[b.len() - 1u64]
+    if !is_lower_alnum(first) || !is_lower_alnum(last) { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if !(is_lower_alnum(c) || c == 45u8 || c == 46u8) {
+            return false
+        }
+        if c == 46u8 && i + 1u64 < b.len() && b[i + 1u64] == 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an HTTP `Range: bytes=...` header against an object of size `total_len`.
+pub fn parse_byte_range(header: str, total_len: u64) -> RangeResult {
+    let t = header.trim()
+    if t.is_empty() { return .None }
+    if !t.starts_with("bytes=") { return .None }
+    if total_len == 0u64 { return .Unsatisfiable }
+    let tb = std.bytes.of_str(t)
+    let spec = std.text.from_utf8_lossy(tb[6u64..tb.len()]).trim()
+    // Only handle first range spec if comma-separated.
+    let first_spec = spec.split(",")[0].trim()
+    let fb = std.bytes.of_str(first_spec)
+    let dash: Option<u64> = for i in 0u64..fb.len() {
+        if fb[i] == 45u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(di) = dash else { return .Unsatisfiable }
+    let left = std.text.from_utf8_lossy(fb[0u64..di]).trim()
+    let right = std.text.from_utf8_lossy(fb[(di + 1u64)..fb.len()]).trim()
+
+    if left.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix = try { std.num.parse_u64(right)? } catch {
+            std.Malformed { .. } => return .Unsatisfiable
+            std.Overflow { .. } => return .Unsatisfiable
+        }
+        if suffix == 0u64 { return .Unsatisfiable }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Satisfiable { start, end_incl: total_len - 1u64 }
+    }
+
+    let start = try { std.num.parse_u64(left)? } catch {
+        std.Malformed { .. } => return .Unsatisfiable
+        std.Overflow { .. } => return .Unsatisfiable
+    }
+    if start >= total_len { return .Unsatisfiable }
+    let end_incl = if right.is_empty() {
+        total_len - 1u64
+    } else {
+        let e = try { std.num.parse_u64(right)? } catch {
+            std.Malformed { .. } => return .Unsatisfiable
+            std.Overflow { .. } => return .Unsatisfiable
+        }
+        if e < start { return .Unsatisfiable }
+        if e >= total_len { total_len - 1u64 } else { e }
+    }
+    .Satisfiable { start, end_incl }
+}
+
+/// Evaluates `If-Match` and `If-None-Match` headers against an object's ETag (for GET/HEAD).
+pub fn eval_conditionals(if_match: str, if_none_match: str, etag: str) -> CondOutcome {
+    if !if_match.trim().is_empty() {
+        let im = strip_quotes(if_match.trim())
+        if im != "*" && im != etag {
+            return .PreconditionFailed412
+        }
+    }
+    if !if_none_match.trim().is_empty() {
+        let inm = strip_quotes(if_none_match.trim())
+        if inm == "*" || inm == etag {
+            return .NotModified304
+        }
+    }
+    .Proceed
+}
+
+/// Formats a Unix timestamp (seconds) as S3 ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.000Z`).
+pub fn format_iso8601_utc(epoch_s: i64) -> str {
+    let (y, mo, d, hh, mm, ss, _) = civil_from_epoch(epoch_s)
+    "${pad4(y)}-${pad2(mo)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}.000Z"
+}
+
+/// Formats a Unix timestamp (seconds) as RFC 7231 HTTP-date (`Mon, 28 Dec 2026 22:00:00 GMT`).
+pub fn format_http_date(epoch_s: i64) -> str {
+    let dows: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mons: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let (y, mo, d, hh, mm, ss, dow) = civil_from_epoch(epoch_s)
+    let dow_s = dows[(dow % 7i64).to_u64()]
+    let mon_s = if mo >= 1i64 && mo <= 12i64 { mons[(mo - 1i64).to_u64()] } else { "Jan" }
+    "${dow_s}, ${pad2(d)} ${mon_s} ${pad4(y)} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)} GMT"
+}
+
+priv fn civil_from_epoch(epoch_s: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let secs = if epoch_s < 0i64 { 0i64 } else { epoch_s }
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    let hh = rem / 3600i64
+    let mm = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    let dow = (days + 4i64) % 7i64 // 1970-01-01 was Thursday (4)
+
+    // Howard Hinnant civil-from-days algorithm.
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yf = if mo <= 2i64 { y + 1i64 } else { y }
+    (yf, mo, d, hh, mm, ss, dow)
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10i64 {
+        "000${v}"
+    } else if v < 100i64 {
+        "00${v}"
+    } else if v < 1000i64 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+priv fn trim_leading_slash(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() || b[0] != 47u8 { return s.clone() }
+    std.text.from_utf8_lossy(b[1u64..b.len()])
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() >= 2u64 && b[0] == 34u8 && b[b.len() - 1u64] == 34u8 {
+        return std.text.from_utf8_lossy(b[1u64..(b.len() - 1u64)])
+    }
+    s.clone()
+}
+
+priv fn is_lower_alnum(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn push_lit(mut out: Vec<u8>, lit: str) {
+    let lb = std.bytes.of_str(lit)
+    for i in 0u64..lb.len() { out.push(lb[i]) }
+}
+
+priv fn slice_eq(hay: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if hay[at + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn slice_starts_with(hay: [u8], at: u64, lit: str) -> bool {
+    slice_eq(hay, at, std.bytes.of_str(lit))
+}

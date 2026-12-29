@@ -1,0 +1,9 @@
+/// Pure-Blood S3 XML serializers/parsers, exact AWS error envelopes, byte-Range & conditional
+/// header evaluators, virtual-hosted/path-style router, and UTC date formatters.
+Package {
+    name: "s3xml"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+}

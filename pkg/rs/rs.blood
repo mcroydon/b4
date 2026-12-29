@@ -1,0 +1,369 @@
+/// Pure-Blood systematic Cauchy Reed-Solomon (`k+m`) erasure codec over `GF(2^8)`.
+///
+/// Design (`caps: []`, zero `unsafe`):
+/// - Field: `GF(2^8)` with standard irreducible polynomial `0x11D` (`x^8 + x^4 + x^3 + x^2 + 1`).
+/// - Encoding matrix: `[I_k ; C_{m x k}]` where `C[r][c] = 1 / ((k + r) ^ c)`.
+///   Every `k x k` submatrix of a Cauchy-extended identity matrix is guaranteed invertible
+///   over `GF(2^8)` for all `k + m <= 256`, and data shards `0..k` are stored verbatim
+///   (zero decode overhead on healthy reads!).
+/// - Integrity: Every shard carries a 128-bit BLAKE3 checksum; corrupted/bit-flipped shards
+///   are detected automatically during `decode_stripe` and reconstructed from the remaining
+///   intact shards.
+namespace rs;
+
+pub const B4_VERSION: str = "0.1.0"
+priv const GF_POLY: u16 = 0x11du16
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidParams
+    NotEnoughShards
+    ShardSizeMismatch
+    SingularMatrix
+}
+
+/// 128-bit BLAKE3 shard digest.
+@derive(Copy, Eq)
+pub struct ShardHash {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn blake3_128(data: [u8]) -> ShardHash {
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    let d = h.finish()
+    let lo = 0u64
+    let hi = 0u64
+    for i in 0u64..8u64 {
+        lo = lo | (d[i].to_u64() << (i * 8u64))
+        hi = hi | (d[i + 8u64].to_u64() << (i * 8u64))
+    }
+    ShardHash { lo, hi }
+}
+
+/// One erasure-coded shard (either systematic data `index < k` or Cauchy parity `index >= k`).
+pub struct Shard {
+    pub index: u32
+    pub checksum: ShardHash
+    pub data: Vec<u8>
+}
+
+pub fn Shard.verify(this: Shard) -> bool {
+    blake3_128(this.data) == this.checksum
+}
+
+/// Result of encoding an object or chunk into `k + m` Reed-Solomon shards.
+pub struct EncodedStripe {
+    pub data_shards: u32
+    pub parity_shards: u32
+    pub original_len: u64
+    pub shard_len: u64
+    pub shards: Vec<Shard>
+}
+
+/// Result of decoding/reconstructing a stripe, reporting whether any shards were repaired.
+pub struct DecodedStripe {
+    pub data: Vec<u8>
+    pub repaired_shards: Vec<Shard>
+}
+
+/// Precomputed `GF(2^8)` log/exp tables + Cauchy parity rows for a `(data_shards, parity_shards)` codec.
+pub struct Codec {
+    pub data_shards: u32
+    pub parity_shards: u32
+    priv exp: [u8; 512]
+    priv log: [u8; 256]
+    priv parity_rows: Vec<u8> // parity_shards * data_shards
+}
+
+/// Constructs a Reed-Solomon `(data_shards + parity_shards)` codec (e.g., `Codec.new(4u32, 2u32)`).
+pub fn Codec.new(data_shards: u32, parity_shards: u32) -> Codec fails { Error } {
+    if data_shards == 0u32 || data_shards.to_u64() + parity_shards.to_u64() > 255u64 {
+        fail Error.InvalidParams
+    }
+    let exp: [u8; 512] = [0u8; 512]
+    let log: [u8; 256] = [0u8; 256]
+    let x = 1u16
+    for i in 0u64..255u64 {
+        exp[i] = x.to_u8()
+        exp[i + 255u64] = x.to_u8()
+        log[x.to_u64()] = i.to_u8()
+        x = x << 1u16
+        if (x & 0x100u16) != 0u16 {
+            x = x ^ GF_POLY
+        }
+    }
+    exp[510] = exp[0]
+    exp[511] = exp[1]
+
+    let k = data_shards.to_u64()
+    let m = parity_shards.to_u64()
+    let parity_rows: Vec<u8> = Vec.with_capacity(m * k)
+    for r in 0u64..m {
+        for c in 0u64..k {
+            // Cauchy entry: 1 / ((k + r) ^ c) in GF(2^8). Distinct row/col indices => always non-zero!
+            let denom = ((k + r) ^ c).to_u8()
+            let inv = gf_inv_with(exp, log, denom)
+            parity_rows.push(inv)
+        }
+    }
+    Codec { data_shards, parity_shards, exp, log, parity_rows }
+}
+
+pub fn Codec.total_shards(this: Codec) -> u32 {
+    this.data_shards + this.parity_shards
+}
+
+/// Encodes `payload` into `k` systematic data shards + `m` Cauchy parity shards,
+/// attaching a BLAKE3-128 checksum to every shard.
+pub fn Codec.encode(this: Codec, payload: [u8]) -> EncodedStripe {
+    let k = this.data_shards.to_u64()
+    let m = this.parity_shards.to_u64()
+    let orig_len = payload.len()
+    let shard_len = if orig_len == 0u64 { 1u64 } else { (orig_len + k - 1u64) / k }
+
+    let shards: Vec<Shard> = Vec.with_capacity(k + m)
+    // 1. Systematic data shards 0..k (zero-padded on the final partial shard).
+    for s in 0u64..k {
+        let buf: Vec<u8> = Vec.with_capacity(shard_len)
+        let base = s * shard_len
+        for b in 0u64..shard_len {
+            let pos = base + b
+            if pos < orig_len {
+                buf.push(payload[pos])
+            } else {
+                buf.push(0u8)
+            }
+        }
+        let h = blake3_128(buf)
+        shards.push(Shard { index: s.to_u32(), checksum: h, data: buf })
+    }
+
+    // 2. Cauchy parity shards k..(k + m).
+    for r in 0u64..m {
+        let pbuf: Vec<u8> = Vec.filled(shard_len, 0u8)
+        for c in 0u64..k {
+            let coeff = this.parity_rows[r * k + c]
+            gf_mul_add_slice(this.exp, this.log, coeff, shards[c].data, mut pbuf)
+        }
+        let h = blake3_128(pbuf)
+        shards.push(Shard { index: (k + r).to_u32(), checksum: h, data: pbuf })
+    }
+
+    EncodedStripe {
+        data_shards: this.data_shards,
+        parity_shards: this.parity_shards,
+        original_len: orig_len,
+        shard_len,
+        shards,
+    }
+}
+
+/// Decodes `original_len` payload bytes from any `>= k` intact, checksum-verified shards.
+///
+/// Automatically verifies each shard's BLAKE3-128 checksum; bit-flipped shards are discarded
+/// and reconstructed on the fly alongside missing shards, returning all repaired shards in
+/// `DecodedStripe.repaired_shards` so the caller can immediately heal degraded storage daemons!
+pub fn Codec.decode(
+    this: Codec,
+    candidates: Vec<Option<Shard>>,
+    original_len: u64,
+) -> DecodedStripe fails { Error } {
+    let k = this.data_shards.to_u64()
+    let m = this.parity_shards.to_u64()
+    let total = k + m
+    if candidates.len() != total {
+        fail Error.InvalidParams
+    }
+
+    // 1. Filter to checksum-verified intact shards and validate uniform shard length.
+    let valid_idx: Vec<u64> = []
+    let valid_data: Vec<Vec<u8>> = []
+    let shard_len = 0u64
+    let intact_mask: Vec<bool> = Vec.filled(total, false)
+
+    for i in 0u64..total {
+        match candidates[i] {
+            .Some(sh) => {
+                if sh.index.to_u64() == i && sh.verify() && !sh.data.is_empty() {
+                    if shard_len == 0u64 {
+                        shard_len = sh.data.len()
+                    } else if sh.data.len() != shard_len {
+                        fail Error.ShardSizeMismatch
+                    }
+                    intact_mask[i] = true
+                    valid_idx.push(i)
+                    valid_data.push(sh.data.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if valid_idx.len() < k {
+        fail Error.NotEnoughShards
+    }
+
+    // 2. Fast path: all k systematic data shards are intact -> zero Galois multiplication for data!
+    let all_data_intact = for c in 0u64..k {
+        if !intact_mask[c] {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let data_bufs: Vec<Vec<u8>> = Vec.with_capacity(k)
+    if all_data_intact {
+        for c in 0u64..k {
+            // Find shard c in valid_idx (it's at position c since we scanned 0..total in order).
+            data_bufs.push(valid_data[c].clone())
+        }
+    } else {
+        // 3. Build the k x k encoding submatrix for the first k intact shards and invert it over GF(2^8).
+        let sub: Vec<u8> = Vec.with_capacity(k * k)
+        for row in 0u64..k {
+            let s_idx = valid_idx[row]
+            if s_idx < k {
+                for col in 0u64..k {
+                    sub.push(if col == s_idx { 1u8 } else { 0u8 })
+                }
+            } else {
+                let prow = s_idx - k
+                for col in 0u64..k {
+                    sub.push(this.parity_rows[prow * k + col])
+                }
+            }
+        }
+        let inv = invert_matrix_gf(this.exp, this.log, sub, k)?
+
+        // Multiply inv * valid_data[0..k] to recover all k original systematic data shards!
+        for d_idx in 0u64..k {
+            let out_buf: Vec<u8> = Vec.filled(shard_len, 0u8)
+            for src in 0u64..k {
+                let coeff = inv[d_idx * k + src]
+                gf_mul_add_slice(this.exp, this.log, coeff, valid_data[src], mut out_buf)
+            }
+            data_bufs.push(out_buf)
+        }
+    }
+
+    // 4. Reassemble original payload bytes (trimming zero-padding to original_len).
+    let out: Vec<u8> = Vec.with_capacity(original_len)
+    for s in 0u64..k {
+        let base = s * shard_len
+        if base >= original_len { break }
+        let take = if base + shard_len <= original_len { shard_len } else { original_len - base }
+        for b in 0u64..take {
+            out.push(data_bufs[s][b])
+        }
+    }
+
+    // 5. Recompute any missing or corrupted shards (both data and parity) for background healing!
+    let repaired: Vec<Shard> = []
+    for i in 0u64..total {
+        if !intact_mask[i] {
+            if i < k {
+                let h = blake3_128(data_bufs[i])
+                repaired.push(Shard { index: i.to_u32(), checksum: h, data: data_bufs[i].clone() })
+            } else {
+                let r = i - k
+                let pbuf: Vec<u8> = Vec.filled(shard_len, 0u8)
+                for c in 0u64..k {
+                    let coeff = this.parity_rows[r * k + c]
+                    gf_mul_add_slice(this.exp, this.log, coeff, data_bufs[c], mut pbuf)
+                }
+                let h = blake3_128(pbuf)
+                repaired.push(Shard { index: i.to_u32(), checksum: h, data: pbuf })
+            }
+        }
+    }
+
+    DecodedStripe { data: out, repaired_shards: repaired }
+}
+
+priv fn gf_mul_with(exp: [u8; 512], log: [u8; 256], a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 { return 0u8 }
+    let sum = log[a.to_u64()].to_u64() + log[b.to_u64()].to_u64()
+    exp[sum]
+}
+
+priv fn gf_inv_with(exp: [u8; 512], log: [u8; 256], a: u8) -> u8 {
+    if a == 0u8 { return 0u8 }
+    exp[255u64 - log[a.to_u64()].to_u64()]
+}
+
+priv fn gf_mul_add_slice(exp: [u8; 512], log: [u8; 256], coeff: u8, src: [u8], mut dst: Vec<u8>) {
+    if coeff == 0u8 { return }
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    if coeff == 1u8 {
+        for i in 0u64..n {
+            dst[i] = dst[i] ^ src[i]
+        }
+        return
+    }
+    let lc = log[coeff.to_u64()].to_u64()
+    for i in 0u64..n {
+        let s = src[i]
+        if s != 0u8 {
+            dst[i] = dst[i] ^ exp[lc + log[s.to_u64()].to_u64()]
+        }
+    }
+}
+
+/// Gauss-Jordan matrix inversion over `GF(2^8)` for a `k x k` matrix.
+priv fn invert_matrix_gf(exp: [u8; 512], log: [u8; 256], mat_in: Vec<u8>, k: u64) -> Vec<u8> fails { Error } {
+    let a = mat_in.clone()
+    let inv: Vec<u8> = Vec.filled(k * k, 0u8)
+    for i in 0u64..k {
+        inv[i * k + i] = 1u8
+    }
+
+    for col in 0u64..k {
+        // Find non-zero pivot row >= col.
+        let pivot_opt: Option<u64> = for r in col..k {
+            if a[r * k + col] != 0u8 {
+                break .Some(r)
+            }
+        } else {
+            .None
+        }
+        let .Some(pivot) = pivot_opt else { fail Error.SingularMatrix }
+
+        // Swap pivot row into `col`.
+        if pivot != col {
+            for j in 0u64..k {
+                let ta = a[col * k + j]
+                a[col * k + j] = a[pivot * k + j]
+                a[pivot * k + j] = ta
+                let ti = inv[col * k + j]
+                inv[col * k + j] = inv[pivot * k + j]
+                inv[pivot * k + j] = ti
+            }
+        }
+
+        // Scale pivot row so diagonal becomes 1.
+        let diag = a[col * k + col]
+        if diag != 1u8 {
+            let scale = gf_inv_with(exp, log, diag)
+            for j in 0u64..k {
+                a[col * k + j] = gf_mul_with(exp, log, a[col * k + j], scale)
+                inv[col * k + j] = gf_mul_with(exp, log, inv[col * k + j], scale)
+            }
+        }
+
+        // Eliminate all other rows in `col`.
+        for r in 0u64..k {
+            if r == col { continue }
+            let factor = a[r * k + col]
+            if factor != 0u8 {
+                for j in 0u64..k {
+                    a[r * k + j] = a[r * k + j] ^ gf_mul_with(exp, log, factor, a[col * k + j])
+                    inv[r * k + j] = inv[r * k + j] ^ gf_mul_with(exp, log, factor, inv[col * k + j])
+                }
+            }
+        }
+    }
+    inv
+}

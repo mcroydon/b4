@@ -1,0 +1,698 @@
+/// S3/R2 Metadata Store (`buckets`, versioned `objects`, `multipart` uploads, `tags`, `CORS`,
+/// `policy`, `lifecycle`) with BLAKE3-verified atomic local persistence + optional `bloodpact`
+/// Multi-VSR + PAR cluster replication.
+namespace meta;
+
+priv const META_MAGIC: u32 = 0x4d344242u32 // "BB4M"
+
+@derive(Copy, Eq)
+pub enum Error {
+    BucketAlreadyExists
+    BucketNotFound
+    BucketNotEmpty
+    InvalidBucketName
+    ObjectNotFound
+    PreconditionFailed
+    UploadNotFound
+    InvalidPart
+    IoFailed
+    CorruptMeta
+}
+
+pub struct BucketRecord {
+    pub name: str
+    pub created_epoch_s: i64
+    pub versioning: str // "", "Enabled", "Suspended"
+    pub public_read: bool
+    pub cors_xml: str
+    pub policy_json: str
+    pub lifecycle_xml: str
+}
+
+pub struct ObjectRecord {
+    pub bucket: str
+    pub key: str
+    pub version_id: str
+    pub is_delete_marker: bool
+    pub etag: str
+    pub size: u64
+    pub content_type: str
+    pub cache_control: str
+    pub created_epoch_s: i64
+    pub user_meta: Vec<s3xml.TagKV>
+    pub tags: Vec<s3xml.TagKV>
+    pub manifest: chunk.BlobManifest
+}
+
+pub struct MultipartPart {
+    pub part_number: u32
+    pub etag: str
+    pub md5_raw: [u8; 16]
+    pub size: u64
+    pub created_epoch_s: i64
+    pub manifest: chunk.BlobManifest
+}
+
+pub struct MultipartUpload {
+    pub upload_id: str
+    pub bucket: str
+    pub key: str
+    pub content_type: str
+    pub cache_control: str
+    pub user_meta: Vec<s3xml.TagKV>
+    pub created_epoch_s: i64
+    pub parts: Vec<MultipartPart>
+}
+
+pub struct ListPage {
+    pub contents: Vec<s3xml.ObjectSummary>
+    pub common_prefixes: Vec<str>
+    pub is_truncated: bool
+    pub next_token: str
+}
+
+pub struct ListQuery {
+    pub bucket: str
+    pub prefix: str
+    pub delimiter: str
+    pub start_after: str
+    pub max_keys: u64
+}
+
+pub struct Store {
+    pub data_dir: str
+    pub bloodpact_addrs: Vec<str>
+    pub buckets: Vec<BucketRecord>
+    pub objects: Vec<ObjectRecord>
+    pub uploads: Vec<MultipartUpload>
+    pub next_seq: u64
+}
+
+pub fn Store.open(data_dir: str, bloodpact_addrs: Vec<str>) -> Store needs { std.sys.Fs } {
+    let st = Store {
+        data_dir: data_dir.clone(),
+        bloodpact_addrs: bloodpact_addrs.clone(),
+        buckets: [],
+        objects: [],
+        uploads: [],
+        next_seq: 1u64,
+    }
+    if !data_dir.is_empty() {
+        let path = "${data_dir}/b4.meta"
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+        match raw_opt {
+            .Some(raw) => {
+                let _ = try { st.decode_snapshot(raw)?; true } catch {
+                    Error.CorruptMeta => false
+                    Error.BucketAlreadyExists => false
+                    Error.BucketNotFound => false
+                    Error.BucketNotEmpty => false
+                    Error.InvalidBucketName => false
+                    Error.ObjectNotFound => false
+                    Error.PreconditionFailed => false
+                    Error.UploadNotFound => false
+                    Error.InvalidPart => false
+                    Error.IoFailed => false
+                }
+            }
+            .None => {}
+        }
+    }
+    st
+}
+
+pub fn Store.next_id(mut this: Store, prefix: str) -> str {
+    let n = this.next_seq
+    this.next_seq = this.next_seq + 1u64
+    "${prefix}_${n}"
+}
+
+pub fn Store.save(this: Store) needs { std.sys.Fs } {
+    if this.data_dir.is_empty() { return }
+    let _ = try { std.sys.Fs.create_dir(this.data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let data = this.encode_snapshot()
+    let path = "${this.data_dir}/b4.meta"
+    let _ = try { std.sys.Fs.write_durable(path, data, .Ordered)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Optional replication of metadata mutation into a live `bloodpact` Multi-VSR + PAR cluster.
+pub fn Store.sync_bloodpact(this: Store, key: str, value: str, cas_absent: bool) -> bool needs { std.sys.Net } {
+    if this.bloodpact_addrs.is_empty() { return true }
+    let n = this.bloodpact_addrs.len()
+    for i in 0u64..n {
+        let addr = this.bloodpact_addrs[i]
+        let (method, path) = if cas_absent {
+            ("POST", "/v1/cas/${key}")
+        } else {
+            ("PUT", "/v1/kv/${key}")
+        }
+        match bp_http_req(addr, method, path, std.bytes.of_str(value)) {
+            .Some((code, body)) => {
+                if code == 200u16 {
+                    if cas_absent {
+                        return body.contains("\"swapped\":true")
+                    }
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+pub fn Store.find_bucket(this: Store, name: str) -> Option<u64> {
+    for i in 0u64..this.buckets.len() {
+        if this.buckets[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Store.create_bucket(mut this: Store, name: str, now_s: i64) needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    if !s3xml.is_valid_bucket_name(name) { fail Error.InvalidBucketName }
+    if this.find_bucket(name).is_some() { fail Error.BucketAlreadyExists }
+    if !this.bloodpact_addrs.is_empty() {
+        let ok = this.sync_bloodpact("b4_bucket_${name}", "${now_s}", true)
+        if !ok { fail Error.BucketAlreadyExists }
+    }
+    this.buckets.push(BucketRecord {
+        name: name.clone(),
+        created_epoch_s: now_s,
+        versioning: "",
+        public_read: false,
+        cors_xml: "",
+        policy_json: "",
+        lifecycle_xml: "",
+    })
+    this.save()
+}
+
+pub fn Store.delete_bucket(mut this: Store, name: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(bi) = this.find_bucket(name) else { fail Error.BucketNotFound }
+    for i in 0u64..this.objects.len() {
+        if this.objects[i].bucket == name && !this.objects[i].is_delete_marker {
+            fail Error.BucketNotEmpty
+        }
+    }
+    let kept: Vec<BucketRecord> = []
+    for i in 0u64..this.buckets.len() {
+        if i != bi { kept.push(this.buckets[i].clone()) }
+    }
+    this.buckets = kept
+    this.save()
+}
+
+/// Finds the latest (active) record index for `(bucket, key)`.
+pub fn Store.find_latest_object(this: Store, bucket: str, key: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..this.objects.len() {
+        if this.objects[i].bucket == bucket && this.objects[i].key == key {
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+pub fn Store.find_object_version(this: Store, bucket: str, key: str, version_id: str) -> Option<u64> {
+    if version_id.is_empty() {
+        return this.find_latest_object(bucket, key)
+    }
+    for i in 0u64..this.objects.len() {
+        if this.objects[i].bucket == bucket && this.objects[i].key == key && this.objects[i].version_id == version_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Commits an object record, respecting bucket versioning and optional `If-None-Match: *` CAS.
+/// Returns any replaced old `BlobManifest` eligible for deletion (when versioning is off).
+pub fn Store.put_object(
+    mut this: Store,
+    rec: ObjectRecord,
+    if_none_match_star: bool,
+) -> Option<chunk.BlobManifest> needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    let .Some(bi) = this.find_bucket(rec.bucket) else { fail Error.BucketNotFound }
+    let existing = this.find_latest_object(rec.bucket, rec.key)
+    if if_none_match_star {
+        match existing {
+            .Some(ei) => {
+                if !this.objects[ei].is_delete_marker {
+                    fail Error.PreconditionFailed
+                }
+            }
+            .None => {}
+        }
+        if !this.bloodpact_addrs.is_empty() {
+            let cas_ok = this.sync_bloodpact("b4_obj_${rec.bucket}_${rec.key}", rec.etag, true)
+            if !cas_ok { fail Error.PreconditionFailed }
+        }
+    } else if !this.bloodpact_addrs.is_empty() {
+        let _ = this.sync_bloodpact("b4_obj_${rec.bucket}_${rec.key}", rec.etag, false)
+    }
+
+    let versioned = this.buckets[bi].versioning == "Enabled"
+    let replaced: Option<chunk.BlobManifest> = .None
+    if !versioned {
+        match existing {
+            .Some(ei) => {
+                if !this.objects[ei].is_delete_marker {
+                    replaced = .Some(this.objects[ei].manifest.clone())
+                }
+                this.objects[ei] = rec.clone()
+                this.save()
+                return replaced
+            }
+            .None => {}
+        }
+    }
+    this.objects.push(rec.clone())
+    this.save()
+    replaced
+}
+
+/// Deletes an object (or creates a delete marker if versioning is Enabled).
+/// Returns `(deleted_manifest_opt, version_id_out, is_delete_marker)`.
+pub fn Store.delete_object(
+    mut this: Store,
+    bucket: str,
+    key: str,
+    version_id: str,
+    now_s: i64,
+) -> (Option<chunk.BlobManifest>, str, bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(bi) = this.find_bucket(bucket) else { fail Error.BucketNotFound }
+    let versioned = this.buckets[bi].versioning == "Enabled"
+
+    if versioned && version_id.is_empty() {
+        let vid = this.next_id("dm")
+        this.objects.push(ObjectRecord {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            version_id: vid.clone(),
+            is_delete_marker: true,
+            etag: "",
+            size: 0u64,
+            content_type: "",
+            cache_control: "",
+            created_epoch_s: now_s,
+            user_meta: [],
+            tags: [],
+            manifest: chunk.BlobManifest {
+                blob_id: "",
+                original_len: 0u64,
+                data_shards: 0u32,
+                parity_shards: 0u32,
+                locations: [],
+            },
+        })
+        this.save()
+        return (.None, vid, true)
+    }
+
+    match this.find_object_version(bucket, key, version_id) {
+        .Some(oi) => {
+            let old_m: Option<chunk.BlobManifest> = if this.objects[oi].is_delete_marker {
+                .None
+            } else {
+                .Some(this.objects[oi].manifest.clone())
+            }
+            let old_vid = this.objects[oi].version_id.clone()
+            let kept: Vec<ObjectRecord> = []
+            for i in 0u64..this.objects.len() {
+                if i != oi { kept.push(this.objects[i].clone()) }
+            }
+            this.objects = kept
+            this.save()
+            (old_m, old_vid, false)
+        }
+        .None => (.None, "", false)
+    }
+}
+
+/// Exact S3 `ListObjectsV2` / `ListObjects` engine with `prefix`, `delimiter`, `CommonPrefixes`,
+/// `start_after` / `continuation_token`, and `max_keys` truncation.
+pub fn Store.list_objects(this: Store, q: ListQuery) -> ListPage fails { Error } {
+    if this.find_bucket(q.bucket).is_none() { fail Error.BucketNotFound }
+
+    // 1. Collect latest active (non-delete-marker) record per unique key matching prefix.
+    let active_keys: Vec<str> = []
+    let active_idxs: Vec<u64> = []
+    for i in 0u64..this.objects.len() {
+        let o = this.objects[i]
+        if o.bucket != q.bucket { continue }
+        if !q.prefix.is_empty() && !o.key.starts_with(q.prefix) { continue }
+        // Update existing key entry with latest version in insertion order.
+        let found: Option<u64> = for k in 0u64..active_keys.len() {
+            if active_keys[k] == o.key { break .Some(k) }
+        } else {
+            .None
+        }
+        match found {
+            .Some(pos) => active_idxs[pos] = i
+            .None => {
+                active_keys.push(o.key.clone())
+                active_idxs.push(i)
+            }
+        }
+    }
+
+    // Filter out delete markers & sort lexicographically by key.
+    let sorted: Vec<ObjectRecord> = []
+    for i in 0u64..active_idxs.len() {
+        let rec = this.objects[active_idxs[i]]
+        if !rec.is_delete_marker {
+            sorted.push(rec.clone())
+        }
+    }
+    for i in 1u64..sorted.len() {
+        let j = i
+        while j > 0u64 && sorted[j].key < sorted[j - 1u64].key {
+            let tmp = sorted[j - 1u64].clone()
+            sorted[j - 1u64] = sorted[j].clone()
+            sorted[j] = tmp
+            j = j - 1u64
+        }
+    }
+
+    // 2. Apply start_after + delimiter folding + max_keys limit.
+    let limit = if q.max_keys == 0u64 || q.max_keys > 1000u64 { 1000u64 } else { q.max_keys }
+    let contents: Vec<s3xml.ObjectSummary> = []
+    let prefixes: Vec<str> = []
+    let truncated = false
+    let last_emitted = ""
+    let pfx_len = std.bytes.of_str(q.prefix).len()
+    let delim_b = std.bytes.of_str(q.delimiter)
+
+    for i in 0u64..sorted.len() {
+        let o = sorted[i]
+        if !q.start_after.is_empty() && o.key <= q.start_after {
+            continue
+        }
+        let folded: Option<str> = if !delim_b.is_empty() {
+            let kb = std.bytes.of_str(o.key)
+            let hit: Option<u64> = if pfx_len + delim_b.len() <= kb.len() {
+                for pos in pfx_len..(kb.len() - delim_b.len() + 1u64) {
+                    let eq = for d in 0u64..delim_b.len() {
+                        if kb[pos + d] != delim_b[d] { break false }
+                    } else {
+                        true
+                    }
+                    if eq { break .Some(pos + delim_b.len()) }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match hit {
+                .Some(end_pos) => .Some(std.text.from_utf8_lossy(kb[0u64..end_pos]))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        match folded {
+            .Some(cp) => {
+                let already = for pi in 0u64..prefixes.len() {
+                    if prefixes[pi] == cp { break true }
+                } else {
+                    false
+                }
+                if already { continue }
+                if contents.len() + prefixes.len() >= limit {
+                    truncated = true
+                    break
+                }
+                prefixes.push(cp.clone())
+                last_emitted = cp
+            }
+            .None => {
+                if contents.len() + prefixes.len() >= limit {
+                    truncated = true
+                    break
+                }
+                contents.push(s3xml.ObjectSummary {
+                    key: o.key.clone(),
+                    last_modified_iso: s3xml.format_iso8601_utc(o.created_epoch_s),
+                    etag: o.etag.clone(),
+                    size: o.size,
+                })
+                last_emitted = o.key.clone()
+            }
+        }
+    }
+
+    ListPage {
+        contents,
+        common_prefixes: prefixes,
+        is_truncated: truncated,
+        next_token: if truncated { last_emitted } else { "" },
+    }
+}
+
+pub fn Store.find_upload(this: Store, upload_id: str) -> Option<u64> {
+    for i in 0u64..this.uploads.len() {
+        if this.uploads[i].upload_id == upload_id { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Binary Metadata Snapshot Codec (BLAKE3-128 Verified)
+// ---------------------------------------------------------------------------
+
+priv fn put_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xffu32).to_u8())
+    b.push(((v >> 8u32) & 0xffu32).to_u8())
+    b.push(((v >> 16u32) & 0xffu32).to_u8())
+    b.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn put_u64(mut b: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { b.push(((v >> (i * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn put_str(mut b: Vec<u8>, s: str) {
+    let sb = std.bytes.of_str(s)
+    put_u32(mut b, sb.len().to_u32())
+    for i in 0u64..sb.len() { b.push(sb[i]) }
+}
+
+priv fn put_manifest(mut b: Vec<u8>, m: chunk.BlobManifest) {
+    put_str(mut b, m.blob_id)
+    put_u64(mut b, m.original_len)
+    put_u32(mut b, m.data_shards)
+    put_u32(mut b, m.parity_shards)
+    put_u32(mut b, m.locations.len().to_u32())
+    for i in 0u64..m.locations.len() {
+        let loc = m.locations[i]
+        put_u32(mut b, loc.shard_index)
+        put_str(mut b, loc.node_addr)
+        put_u64(mut b, loc.checksum_lo)
+        put_u64(mut b, loc.checksum_hi)
+    }
+}
+
+priv fn put_tags(mut b: Vec<u8>, tags: Vec<s3xml.TagKV>) {
+    put_u32(mut b, tags.len().to_u32())
+    for i in 0u64..tags.len() {
+        put_str(mut b, tags[i].key)
+        put_str(mut b, tags[i].value)
+    }
+}
+
+priv fn Store.encode_snapshot(this: Store) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(512u64)
+    put_u64(mut payload, this.next_seq)
+    put_u32(mut payload, this.buckets.len().to_u32())
+    for i in 0u64..this.buckets.len() {
+        let bk = this.buckets[i]
+        put_str(mut payload, bk.name)
+        put_u64(mut payload, bk.created_epoch_s.to_u64())
+        put_str(mut payload, bk.versioning)
+        payload.push(if bk.public_read { 1u8 } else { 0u8 })
+        put_str(mut payload, bk.cors_xml)
+        put_str(mut payload, bk.policy_json)
+        put_str(mut payload, bk.lifecycle_xml)
+    }
+    put_u32(mut payload, this.objects.len().to_u32())
+    for i in 0u64..this.objects.len() {
+        let o = this.objects[i]
+        put_str(mut payload, o.bucket)
+        put_str(mut payload, o.key)
+        put_str(mut payload, o.version_id)
+        payload.push(if o.is_delete_marker { 1u8 } else { 0u8 })
+        put_str(mut payload, o.etag)
+        put_u64(mut payload, o.size)
+        put_str(mut payload, o.content_type)
+        put_str(mut payload, o.cache_control)
+        put_u64(mut payload, o.created_epoch_s.to_u64())
+        put_tags(mut payload, o.user_meta)
+        put_tags(mut payload, o.tags)
+        put_manifest(mut payload, o.manifest)
+    }
+    let h = rs.blake3_128(payload)
+    let out: Vec<u8> = Vec.with_capacity(20u64 + payload.len())
+    put_u32(mut out, META_MAGIC)
+    put_u64(mut out, h.lo)
+    put_u64(mut out, h.hi)
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    out
+}
+
+priv fn read_u32(d: [u8], mut pos: u64) -> u32 fails { Error } {
+    if pos + 4u64 > d.len() { fail Error.CorruptMeta }
+    let v = d[pos].to_u32()
+        | (d[pos + 1u64].to_u32() << 8u32)
+        | (d[pos + 2u64].to_u32() << 16u32)
+        | (d[pos + 3u64].to_u32() << 24u32)
+    pos = pos + 4u64
+    v
+}
+
+priv fn read_u64(d: [u8], mut pos: u64) -> u64 fails { Error } {
+    if pos + 8u64 > d.len() { fail Error.CorruptMeta }
+    let v = 0u64
+    for i in 0u64..8u64 { v = v | (d[pos + i].to_u64() << (i * 8u64)) }
+    pos = pos + 8u64
+    v
+}
+
+priv fn read_str(d: [u8], mut pos: u64) -> str fails { Error } {
+    let n = read_u32(d, mut pos)?.to_u64()
+    if pos + n > d.len() { fail Error.CorruptMeta }
+    let s = std.text.from_utf8_lossy(d[pos..(pos + n)])
+    pos = pos + n
+    s
+}
+
+priv fn read_tags(d: [u8], mut pos: u64) -> Vec<s3xml.TagKV> fails { Error } {
+    let n = read_u32(d, mut pos)?.to_u64()
+    let out: Vec<s3xml.TagKV> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let k = read_str(d, mut pos)?
+        let v = read_str(d, mut pos)?
+        out.push(s3xml.TagKV { key: k, value: v })
+    }
+    out
+}
+
+priv fn read_manifest(d: [u8], mut pos: u64) -> chunk.BlobManifest fails { Error } {
+    let blob_id = read_str(d, mut pos)?
+    let original_len = read_u64(d, mut pos)?
+    let data_shards = read_u32(d, mut pos)?
+    let parity_shards = read_u32(d, mut pos)?
+    let nloc = read_u32(d, mut pos)?.to_u64()
+    let locs: Vec<chunk.ShardLocation> = Vec.with_capacity(nloc)
+    for _ in 0u64..nloc {
+        let shard_index = read_u32(d, mut pos)?
+        let node_addr = read_str(d, mut pos)?
+        let checksum_lo = read_u64(d, mut pos)?
+        let checksum_hi = read_u64(d, mut pos)?
+        locs.push(chunk.ShardLocation { shard_index, node_addr, checksum_lo, checksum_hi })
+    }
+    chunk.BlobManifest { blob_id, original_len, data_shards, parity_shards, locations: locs }
+}
+
+priv fn Store.decode_snapshot(mut this: Store, raw: [u8]) fails { Error } {
+    if raw.len() < 20u64 { fail Error.CorruptMeta }
+    let pos = 0u64
+    let magic = read_u32(raw, mut pos)?
+    if magic != META_MAGIC { fail Error.CorruptMeta }
+    let lo = read_u64(raw, mut pos)?
+    let hi = read_u64(raw, mut pos)?
+    let payload = raw[20u64..raw.len()]
+    if rs.blake3_128(payload) != (rs.ShardHash { lo, hi }) {
+        fail Error.CorruptMeta
+    }
+    let p = 0u64
+    this.next_seq = read_u64(payload, mut p)?
+    let nb = read_u32(payload, mut p)?.to_u64()
+    let buckets: Vec<BucketRecord> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        let name = read_str(payload, mut p)?
+        let created_epoch_s = read_u64(payload, mut p)?.to_i64()
+        let versioning = read_str(payload, mut p)?
+        if p >= payload.len() { fail Error.CorruptMeta }
+        let public_read = payload[p] != 0u8
+        p = p + 1u64
+        let cors_xml = read_str(payload, mut p)?
+        let policy_json = read_str(payload, mut p)?
+        let lifecycle_xml = read_str(payload, mut p)?
+        buckets.push(BucketRecord { name, created_epoch_s, versioning, public_read, cors_xml, policy_json, lifecycle_xml })
+    }
+    let no = read_u32(payload, mut p)?.to_u64()
+    let objects: Vec<ObjectRecord> = Vec.with_capacity(no)
+    for _ in 0u64..no {
+        let bucket = read_str(payload, mut p)?
+        let key = read_str(payload, mut p)?
+        let version_id = read_str(payload, mut p)?
+        if p >= payload.len() { fail Error.CorruptMeta }
+        let is_delete_marker = payload[p] != 0u8
+        p = p + 1u64
+        let etag = read_str(payload, mut p)?
+        let size = read_u64(payload, mut p)?
+        let content_type = read_str(payload, mut p)?
+        let cache_control = read_str(payload, mut p)?
+        let created_epoch_s = read_u64(payload, mut p)?.to_i64()
+        let user_meta = read_tags(payload, mut p)?
+        let tags = read_tags(payload, mut p)?
+        let manifest = read_manifest(payload, mut p)?
+        objects.push(ObjectRecord {
+            bucket, key, version_id, is_delete_marker, etag, size, content_type,
+            cache_control, created_epoch_s, user_meta, tags, manifest,
+        })
+    }
+    this.buckets = buckets
+    this.objects = objects
+}
+
+// ---------------------------------------------------------------------------
+// Minimal `bloodpact` Multi-VSR HTTP Client
+// ---------------------------------------------------------------------------
+
+priv fn bp_http_req(addr_str: str, method: str, path: str, body: [u8]) -> Option<(u16, str)> needs { std.sys.Net } {
+    let b = std.bytes.of_str(addr_str)
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col else { return .None }
+    let host = std.text.from_utf8_lossy(b[0u64..ci])
+    let port_s = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(port_s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if p == 0u64 || p > 65535u64 { return .None }
+    let saddr = try { std.sys.SocketAddr.parse_ip(host, p.to_u16())? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }))? } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${addr_str}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head))?
+        if !body.is_empty() { std.sys.Net.send(fd, body)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 || rx.len() > 65536u64 { break }
+    }
+    let view = rx.view_of()
+    if view.len() < 12u64 { return .None }
+    let full = std.text.from_utf8_lossy(view)
+    let lines = full.split("\r\n")
+    let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+    if parts.len() < 2u64 { return .None }
+    let code = (try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }).to_u16()
+    .Some((code, full))
+}
