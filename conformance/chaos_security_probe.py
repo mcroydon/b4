@@ -210,8 +210,13 @@ def main():
             procs.append(p)
             assert wait_port(node_ports[idx])
 
-        shard_files = glob.glob(os.path.join(node_dirs[1], "shards", "*.shd"))
-        assert shard_files, "expected shard on node1"
+        # Find a systematic data shard (*_s0.shd .. *_s3.shd) across the 6 nodes so
+        # a normal systematic GET reads it, detects bit-rot, reconstructs, and heals it on disk!
+        shard_files = []
+        for nd in node_dirs:
+            shard_files.extend(glob.glob(os.path.join(nd, "shards", "*_s0.shd")))
+            shard_files.extend(glob.glob(os.path.join(nd, "shards", "*_s1.shd")))
+        assert shard_files, "expected systematic data shard on storage nodes"
         corrupt_path = shard_files[0]
         with open(corrupt_path, "rb") as f:
             orig_shard = f.read()
