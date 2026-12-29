@@ -21,8 +21,10 @@
 - [x] **OpenTelemetry OTLP/HTTP tracing (`pkg/server/otel.blood`):** W3C `traceparent` + OTLP/HTTP JSON span export
 - [x] **6-daemon 4+2 RS `SIGKILL` + bit-rot self-healing + security + OTEL + mTLS CI probe (`conformance/chaos_security_probe.py`)**
 
+## v0.3.1 — 4 MiB Multi-Chunk RS Striping & Background Bit-Rot Scrubber ✅ (Current)
+- [x] **4 MiB Multi-Chunk Streaming Striping (`pkg/chunk`, `pkg/meta`):** Bounded 4 MiB Cauchy RS stripes (`--stripe-bytes`, `META_MAGIC_V2` backwards-compatible manifests) with per-stripe HRW placement and online healing
+- [x] **Background Continuous Bit-Rot Scrubber (`pkg/chunk.scrub_blob`, `pkg/engine`, `pkg/server`):** Periodic round-robin + on-demand `POST /_b4/scrub` proactive BLAKE3 verification & RS self-healing across ALL data + parity shards on cold objects without client reads (`conformance/striping_scrub_probe.py`)
+
 ## Next Priorities (v0.3.x Backlog)
-- [ ] **4 MiB Multi-Chunk Streaming Striping:** Stream multi-GB objects in bounded 4 MiB Cauchy RS stripes instead of buffering whole payloads in memory
-- [ ] **Background Continuous Bit-Rot Scrubber:** Periodic proactive shard BLAKE3 verification & online RS self-healing for cold objects even without client reads
 - [ ] **Whole-Node Decommissioning & Rebalancing:** Automatic shard re-replication via `bloodpact/pkg/swim` membership changes
 - [ ] **`bsqlite` Indexed Metadata Option & `ceph/s3-tests` (MIT) CI Suite**

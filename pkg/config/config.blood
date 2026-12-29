@@ -37,6 +37,8 @@ pub struct Config {
     pub tls_key: str
     pub data_shards: u32
     pub parity_shards: u32
+    pub stripe_bytes: u64 = 4_194_304u64
+    pub scrub_interval_s: u64 = 60u64
     pub storage_nodes: Vec<str>
     pub bloodpact_addrs: Vec<str>
     pub keys: Vec<AccessKey>
@@ -54,6 +56,8 @@ pub fn Config.default() -> Config {
         tls_key: "",
         data_shards: 4u32,
         parity_shards: 2u32,
+        stripe_bytes: 4_194_304u64,
+        scrub_interval_s: 60u64,
         storage_nodes: [],
         bloodpact_addrs: [],
         keys: [],
@@ -178,6 +182,12 @@ priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "parity_shards" {
         if v < 0i64 || v > 32i64 { fail Error { detail: "invalid parity_shards ${v}" } }
         cfg.parity_shards = v.to_u32()
+    } else if key == "stripe_bytes" {
+        if v <= 0i64 { fail Error { detail: "invalid stripe_bytes ${v}" } }
+        cfg.stripe_bytes = v.to_u64()
+    } else if key == "scrub_interval_s" {
+        if v < 0i64 { fail Error { detail: "invalid scrub_interval_s ${v}" } }
+        cfg.scrub_interval_s = v.to_u64()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -314,7 +324,7 @@ priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fa
     if doc.get(node, "secret_key") is .Some(nid) {
         if doc.as_str(nid) is .Some(sv) { apply_str_kv(mut cfg, "secret_key", sv)? }
     }
-    let int_keys: [str; 4] = ["port", "bind_port", "data_shards", "parity_shards"]
+    let int_keys: [str; 6] = ["port", "bind_port", "data_shards", "parity_shards", "stripe_bytes", "scrub_interval_s"]
     for k in int_keys {
         if doc.get(node, k) is .Some(nid) {
             if doc.as_i64(nid) is .Some(iv) {

@@ -2,6 +2,20 @@
 
 All notable changes to `b4` are documented in this file.
 
+## [0.3.1] — 2026-12-29
+
+### Added
+- **4 MiB Multi-Chunk Bounded Reed-Solomon Striping (`pkg/chunk`, `pkg/meta`):** Objects larger than `stripe_bytes` (default `4_194_304` bytes / 4 MiB, configurable via `--stripe-bytes` or config file) are split into bounded Cauchy RS stripes (`_c<stripe>_s<shard>`) with per-stripe HRW node placement, `META_MAGIC_V2` (`BB4C`) backwards-compatible manifest persistence, and online per-stripe degraded reconstruction.
+- **Background Continuous Bit-Rot Scrubber (`pkg/chunk.scrub_blob`, `pkg/engine`, `pkg/server`):** Periodic round-robin scrubber (`--scrub-interval-s`, default `60s`) plus on-demand `POST /_b4/scrub` proactively BLAKE3-verifies **all `k + m` shards** (both systematic data and Cauchy parity) on cold objects without client reads and automatically heals bit-rotted or missing shards back to `b4 node` daemons; counters (`scrub_runs_total`, `scrub_shards_checked`, `scrub_repairs_total`, `stripe_bytes`) exposed in `/_b4/stats`.
+- **CI Verification (`conformance/striping_scrub_probe.py`):** 4/4 probes verifying 5-stripe 4+2 RS survival across 2 simultaneous `SIGKILL`ed storage daemons, 5 MiB default 4 MiB stripe PUT/GET integrity, and background cold parity-shard bit-rot auto-healing with zero client GETs.
+
+## [0.3.0] — 2026-12-29
+
+### Added
+- **Branchless `GF(2^8)` Reed-Solomon Multiplication (`pkg/rs`):** 256-byte L1-resident multiplication row tables eliminating inner-loop branches.
+- **Adversarial S3 HTTP Hardening (`pkg/server`):** RFC 9112 §6.3 `Transfer-Encoding` + `Content-Length` conflict rejection, duplicate CL validation, 64 KiB header cap (`431`), Slowloris idle sweep, CRLF sanitization, and S3 key validation.
+- **Pure-Blood Peer mTLS 1.3 (`pkg/chunk/peer_mtls.blood`) & OpenTelemetry OTLP/HTTP Tracing (`pkg/server/otel.blood`):** CA-verified mutual X.509 authentication between `b4 server` and `b4 node` daemons plus W3C `traceparent` span export.
+
 ## [0.2.0] — 2026-12-28
 
 ### Added

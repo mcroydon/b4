@@ -1,6 +1,7 @@
 /// Local & Distributed `k+m` (4+2) Reed-Solomon Chunk Store + `b4 node` Storage Daemon.
 namespace chunk;
 
+pub const DEFAULT_STRIPE_BYTES: u64 = 4_194_304u64 // 4 MiB bounded Reed-Solomon stripe size
 priv const MAX_SHARD_BYTES: u64 = 67_108_864u64 // 64 MiB per shard
 priv const MAX_DAEMON_CONNS: u64 = 128u64
 priv const TOKEN_LISTENER: u64 = 1u64
@@ -29,6 +30,7 @@ pub struct BlobManifest {
     pub data_shards: u32
     pub parity_shards: u32
     pub locations: Vec<ShardLocation>
+    pub stripe_bytes: u64 = 0u64
 }
 
 pub struct Config {
@@ -37,11 +39,19 @@ pub struct Config {
     pub parity_shards: u32
     pub storage_nodes: Vec<str>
     pub peer_tls: Option<PeerTlsConfig> = .None
+    pub stripe_bytes: u64 = DEFAULT_STRIPE_BYTES
 }
 
 pub struct ReadResult {
     pub data: Vec<u8>
     pub repaired_count: u64
+}
+
+@derive(Copy)
+pub struct ScrubOutcome {
+    pub checked_shards: u64
+    pub corrupt_shards: u64
+    pub repaired_shards: u64
 }
 
 /// Validates that a blob/shard ID contains only safe `[a-zA-Z0-9._-]` characters (blocks path traversal).
@@ -98,8 +108,20 @@ pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-/// Writes `payload` either to local atomic storage (scale-down) or striped across `k+m` (4+2)
-/// `b4 node` storage daemons via Reed-Solomon erasure coding (scale-up).
+priv fn effective_stripe_bytes(configured: u64) -> u64 {
+    if configured == 0u64 { DEFAULT_STRIPE_BYTES } else { configured }
+}
+
+priv fn shard_id_for(blob_id: str, num_stripes: u64, stripe_idx: u64, shard_idx: u64) -> str {
+    if num_stripes <= 1u64 {
+        "${blob_id}_s${shard_idx}"
+    } else {
+        "${blob_id}_c${stripe_idx}_s${shard_idx}"
+    }
+}
+
+/// Writes `payload` either to local atomic storage (scale-down) or striped in bounded `stripe_bytes`
+/// chunks (default 4 MiB) across `k+m` (4+2) `b4 node` storage daemons via Reed-Solomon erasure coding.
 pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
     if !is_safe_id(blob_id) { fail Error.InvalidShardId }
 
@@ -124,10 +146,11 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
                 checksum_lo: h.lo,
                 checksum_hi: h.hi,
             }],
+            stripe_bytes: 0u64,
         }
     }
 
-    // Scale-up path: Reed-Solomon (k+m) striping across live storage daemons selected by HRW.
+    // Scale-up path: Bounded multi-stripe Reed-Solomon (k+m) across live storage daemons selected by HRW.
     let k = if config.data_shards == 0u32 { 4u32 } else { config.data_shards }
     let m = config.parity_shards
     let total = (k + m).to_u64()
@@ -140,27 +163,42 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
         rs.Error.ShardSizeMismatch => fail Error.InvalidConfig
         rs.Error.SingularMatrix => fail Error.InvalidConfig
     }
-    let stripe = codec.encode(payload)
-    let targets = select_nodes_hrw(config.storage_nodes, blob_id, total)
 
-    let locations: Vec<ShardLocation> = Vec.with_capacity(total)
-    let written = 0u64
-    for i in 0u64..total {
-        let sh = stripe.shards[i]
-        let sid = "${blob_id}_s${i}"
-        if http_put_shard(targets[i], config.peer_tls, sid, sh.data) {
-            written = written + 1u64
-        }
-        locations.push(ShardLocation {
-            shard_index: i.to_u32(),
-            node_addr: targets[i].clone(),
-            checksum_lo: sh.checksum.lo,
-            checksum_hi: sh.checksum.hi,
-        })
+    let sbytes = effective_stripe_bytes(config.stripe_bytes)
+    let num_stripes = if payload.len() <= sbytes {
+        1u64
+    } else {
+        (payload.len() + sbytes - 1u64) / sbytes
     }
 
-    if written < k.to_u64() {
-        fail Error.NotEnoughStorageNodes
+    let locations: Vec<ShardLocation> = Vec.with_capacity(num_stripes * total)
+    for c in 0u64..num_stripes {
+        let off = c * sbytes
+        let end = if off + sbytes <= payload.len() { off + sbytes } else { payload.len() }
+        let stripe = codec.encode(payload[off..end])
+        let targets = if num_stripes == 1u64 {
+            select_nodes_hrw(config.storage_nodes, blob_id, total)
+        } else {
+            select_nodes_hrw(config.storage_nodes, "${blob_id}_c${c}", total)
+        }
+
+        let written = 0u64
+        for i in 0u64..total {
+            let sh = stripe.shards[i]
+            let sid = shard_id_for(blob_id, num_stripes, c, i)
+            if http_put_shard(targets[i], config.peer_tls, sid, sh.data) {
+                written = written + 1u64
+            }
+            locations.push(ShardLocation {
+                shard_index: i.to_u32(),
+                node_addr: targets[i].clone(),
+                checksum_lo: sh.checksum.lo,
+                checksum_hi: sh.checksum.hi,
+            })
+        }
+        if written < k.to_u64() {
+            fail Error.NotEnoughStorageNodes
+        }
     }
 
     BlobManifest {
@@ -169,11 +207,12 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
         data_shards: k,
         parity_shards: m,
         locations,
+        stripe_bytes: if num_stripes > 1u64 { sbytes } else { 0u64 },
     }
 }
 
-/// Reads and verifies `manifest` bytes, reconstructing missing or bit-flipped Reed-Solomon
-/// shards on the fly and automatically healing degraded storage daemons!
+/// Reads and verifies `manifest` bytes across all stripes, reconstructing missing or bit-flipped
+/// Reed-Solomon shards on the fly and automatically healing degraded storage daemons!
 pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
     if !is_safe_id(manifest.blob_id) { fail Error.InvalidShardId }
 
@@ -190,10 +229,15 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
         return ReadResult { data: raw, repaired_count: 0u64 }
     }
 
-    // Scale-up distributed RS read with fast-path (data shards only) + parity fallback + online heal!
+    // Scale-up distributed RS read with per-stripe fast-path (data shards only) + parity fallback + online heal!
     let k = manifest.data_shards
     let m = manifest.parity_shards
-    let total = manifest.locations.len()
+    let total = (k + m).to_u64()
+    if total == 0u64 || manifest.locations.is_empty() || (manifest.locations.len() % total) != 0u64 {
+        fail Error.InvalidConfig
+    }
+    let num_stripes = manifest.locations.len() / total
+    let sbytes = if manifest.stripe_bytes > 0u64 { manifest.stripe_bytes } else { manifest.original_len }
     let codec = try { rs.Codec.new(k, m)? } catch {
         rs.Error.InvalidParams => fail Error.InvalidConfig
         rs.Error.NotEnoughShards => fail Error.InvalidConfig
@@ -201,89 +245,221 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
         rs.Error.SingularMatrix => fail Error.InvalidConfig
     }
 
-    let candidates: Vec<Option<rs.Shard>> = Vec.with_capacity(total)
-    for _ in 0u64..total { candidates.push(.None) }
+    let out: Vec<u8> = Vec.with_capacity(manifest.original_len)
+    let total_healed = 0u64
 
-    // Step 1: Fetch systematic data shards 0..k first.
-    let intact_data = 0u64
-    for i in 0u64..k.to_u64() {
-        let loc = manifest.locations[i]
-        let sid = "${manifest.blob_id}_s${i}"
-        match http_get_shard(loc.node_addr, config.peer_tls, sid) {
-            .Some(bytes) => {
-                let sh = rs.Shard {
-                    index: i.to_u32(),
-                    checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
-                    data: bytes,
-                }
-                if sh.verify() {
-                    intact_data = intact_data + 1u64
-                    candidates[i] = .Some(sh)
-                }
-            }
-            .None => {}
+    for c in 0u64..num_stripes {
+        let loc_base = c * total
+        let off = c * sbytes
+        let stripe_orig_len = if num_stripes == 1u64 {
+            manifest.original_len
+        } else if off + sbytes <= manifest.original_len {
+            sbytes
+        } else if off < manifest.original_len {
+            manifest.original_len - off
+        } else {
+            0u64
         }
-    }
 
-    // Step 2: If all k systematic data shards are intact, reassemble immediately with zero parity reads!
-    if intact_data == k.to_u64() {
-        let dec = try { codec.decode(candidates, manifest.original_len)? } catch {
+        let candidates: Vec<Option<rs.Shard>> = Vec.with_capacity(total)
+        for _ in 0u64..total { candidates.push(.None) }
+
+        // Step 1: Fetch systematic data shards 0..k first.
+        let intact_data = 0u64
+        for i in 0u64..k.to_u64() {
+            let loc = manifest.locations[loc_base + i]
+            let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+            match http_get_shard(loc.node_addr, config.peer_tls, sid) {
+                .Some(bytes) => {
+                    let sh = rs.Shard {
+                        index: i.to_u32(),
+                        checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                        data: bytes,
+                    }
+                    if sh.verify() {
+                        intact_data = intact_data + 1u64
+                        candidates[i] = .Some(sh)
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        // Step 2: If all k systematic data shards are intact, reassemble immediately with zero parity reads!
+        if intact_data == k.to_u64() {
+            let dec = try { codec.decode(candidates, stripe_orig_len)? } catch {
+                rs.Error.InvalidParams => fail Error.ReconstructionFailed
+                rs.Error.NotEnoughShards => fail Error.ReconstructionFailed
+                rs.Error.ShardSizeMismatch => fail Error.ReconstructionFailed
+                rs.Error.SingularMatrix => fail Error.ReconstructionFailed
+            }
+            for bi in 0u64..dec.data.len() { out.push(dec.data[bi]) }
+            continue
+        }
+
+        // Step 3: Degraded read (missing or bit-flipped data shard!) -> fetch parity shards k..total!
+        for i in k.to_u64()..total {
+            let loc = manifest.locations[loc_base + i]
+            let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+            match http_get_shard(loc.node_addr, config.peer_tls, sid) {
+                .Some(bytes) => {
+                    let sh = rs.Shard {
+                        index: i.to_u32(),
+                        checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                        data: bytes,
+                    }
+                    if sh.verify() {
+                        candidates[i] = .Some(sh)
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        let dec = try { codec.decode(candidates, stripe_orig_len)? } catch {
             rs.Error.InvalidParams => fail Error.ReconstructionFailed
             rs.Error.NotEnoughShards => fail Error.ReconstructionFailed
             rs.Error.ShardSizeMismatch => fail Error.ReconstructionFailed
             rs.Error.SingularMatrix => fail Error.ReconstructionFailed
         }
-        return ReadResult { data: dec.data, repaired_count: 0u64 }
-    }
+        for bi in 0u64..dec.data.len() { out.push(dec.data[bi]) }
 
-    // Step 3: Degraded read (missing or bit-flipped data shard!) -> fetch parity shards k..total!
-    for i in k.to_u64()..total {
-        let loc = manifest.locations[i]
-        let sid = "${manifest.blob_id}_s${i}"
-        match http_get_shard(loc.node_addr, config.peer_tls, sid) {
-            .Some(bytes) => {
-                let sh = rs.Shard {
-                    index: i.to_u32(),
-                    checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
-                    data: bytes,
+        // Step 4: Online repair: push reconstructed shards back to their storage daemons!
+        for ri in 0u64..dec.repaired_shards.len() {
+            let rsh = dec.repaired_shards[ri]
+            let idx = rsh.index.to_u64()
+            if idx < total {
+                let sid = shard_id_for(manifest.blob_id, num_stripes, c, idx)
+                if http_put_shard(manifest.locations[loc_base + idx].node_addr, config.peer_tls, sid, rsh.data) {
+                    total_healed = total_healed + 1u64
                 }
-                if sh.verify() {
-                    candidates[i] = .Some(sh)
-                }
-            }
-            .None => {}
-        }
-    }
-
-    let dec = try { codec.decode(candidates, manifest.original_len)? } catch {
-        rs.Error.InvalidParams => fail Error.ReconstructionFailed
-        rs.Error.NotEnoughShards => fail Error.ReconstructionFailed
-        rs.Error.ShardSizeMismatch => fail Error.ReconstructionFailed
-        rs.Error.SingularMatrix => fail Error.ReconstructionFailed
-    }
-
-    // Step 4: Online background-style repair: push reconstructed shards back to their storage daemons!
-    let healed = 0u64
-    for ri in 0u64..dec.repaired_shards.len() {
-        let rsh = dec.repaired_shards[ri]
-        let idx = rsh.index.to_u64()
-        if idx < manifest.locations.len() {
-            let sid = "${manifest.blob_id}_s${idx}"
-            if http_put_shard(manifest.locations[idx].node_addr, config.peer_tls, sid, rsh.data) {
-                healed = healed + 1u64
             }
         }
     }
 
-    ReadResult { data: dec.data, repaired_count: healed }
+    ReadResult { data: out, repaired_count: total_healed }
 }
 
-/// Deletes a blob's local file or distributed shards (best-effort across storage daemons).
+/// Proactively verifies ALL `k + m` shards (both systematic data AND Cauchy parity!) across every
+/// stripe of `manifest`, detecting silent cold bit-rot and healing corrupt/missing shards on disk.
+pub fn scrub_blob(config: Config, manifest: BlobManifest) -> ScrubOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if !is_safe_id(manifest.blob_id) || manifest.locations.is_empty() {
+        return ScrubOutcome { checked_shards: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
+    }
+
+    // Scale-down local scrub: verify BLAKE3-128 checksum on disk.
+    if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
+        let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+        let ok = match raw_opt {
+            .Some(raw) => rs.blake3_128(raw) == (rs.ShardHash { lo: manifest.locations[0].checksum_lo, hi: manifest.locations[0].checksum_hi })
+            .None => false
+        }
+        return ScrubOutcome {
+            checked_shards: 1u64,
+            corrupt_shards: if ok { 0u64 } else { 1u64 },
+            repaired_shards: 0u64,
+        }
+    }
+
+    let k = manifest.data_shards
+    let m = manifest.parity_shards
+    let total = (k + m).to_u64()
+    if total == 0u64 || (manifest.locations.len() % total) != 0u64 {
+        return ScrubOutcome { checked_shards: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
+    }
+    let codec_res: Result<rs.Codec, rs.Error> = try { .Ok(rs.Codec.new(k, m)?) } catch { e => .Err(e) }
+    let .Ok(codec) = codec_res else {
+        return ScrubOutcome { checked_shards: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
+    }
+
+    let num_stripes = manifest.locations.len() / total
+    let sbytes = if manifest.stripe_bytes > 0u64 { manifest.stripe_bytes } else { manifest.original_len }
+    let checked = 0u64
+    let corrupt = 0u64
+    let repaired = 0u64
+
+    for c in 0u64..num_stripes {
+        let loc_base = c * total
+        let off = c * sbytes
+        let stripe_orig_len = if num_stripes == 1u64 {
+            manifest.original_len
+        } else if off + sbytes <= manifest.original_len {
+            sbytes
+        } else if off < manifest.original_len {
+            manifest.original_len - off
+        } else {
+            0u64
+        }
+
+        let candidates: Vec<Option<rs.Shard>> = Vec.with_capacity(total)
+        for _ in 0u64..total { candidates.push(.None) }
+        let intact = 0u64
+
+        // Fetch and BLAKE3-verify EVERY shard (0..k systematic AND k..total parity)!
+        for i in 0u64..total {
+            checked = checked + 1u64
+            let loc = manifest.locations[loc_base + i]
+            let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+            match http_get_shard(loc.node_addr, config.peer_tls, sid) {
+                .Some(bytes) => {
+                    let sh = rs.Shard {
+                        index: i.to_u32(),
+                        checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                        data: bytes,
+                    }
+                    if sh.verify() {
+                        intact = intact + 1u64
+                        candidates[i] = .Some(sh)
+                    } else {
+                        corrupt = corrupt + 1u64
+                    }
+                }
+                .None => {
+                    corrupt = corrupt + 1u64
+                }
+            }
+        }
+
+        // If any shard (data OR parity) was missing/corrupt and at least k shards remain intact, repair it!
+        if intact < total && intact >= k.to_u64() {
+            let dec_res: Result<rs.DecodedStripe, rs.Error> = try { .Ok(codec.decode(candidates, stripe_orig_len)?) } catch { e => .Err(e) }
+            if dec_res is .Ok(dec) {
+                for ri in 0u64..dec.repaired_shards.len() {
+                    let rsh = dec.repaired_shards[ri]
+                    let idx = rsh.index.to_u64()
+                    if idx < total {
+                        let sid = shard_id_for(manifest.blob_id, num_stripes, c, idx)
+                        if http_put_shard(manifest.locations[loc_base + idx].node_addr, config.peer_tls, sid, rsh.data) {
+                            repaired = repaired + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ScrubOutcome { checked_shards: checked, corrupt_shards: corrupt, repaired_shards: repaired }
+}
+
+/// Deletes a blob's local file or distributed multi-stripe shards (best-effort across storage daemons).
 pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     if !is_safe_id(manifest.blob_id) { return }
     if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
         let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
         let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    let total = (manifest.data_shards + manifest.parity_shards).to_u64()
+    if total > 0u64 && (manifest.locations.len() % total) == 0u64 {
+        let num_stripes = manifest.locations.len() / total
+        for c in 0u64..num_stripes {
+            let loc_base = c * total
+            for i in 0u64..total {
+                let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+                let _ = http_delete_shard(manifest.locations[loc_base + i].node_addr, config.peer_tls, sid)
+            }
+        }
         return
     }
     for i in 0u64..manifest.locations.len() {

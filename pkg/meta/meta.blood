@@ -3,7 +3,8 @@
 /// Multi-VSR + PAR cluster replication.
 namespace meta;
 
-priv const META_MAGIC: u32 = 0x4d344242u32 // "BB4M"
+priv const META_MAGIC: u32 = 0x4d344242u32    // "BB4M" (v1)
+priv const META_MAGIC_V2: u32 = 0x4d344243u32 // "BB4C" (v2: persists manifest.stripe_bytes)
 
 @derive(Copy, Eq)
 pub enum Error {
@@ -568,6 +569,7 @@ priv fn put_manifest(mut b: Vec<u8>, m: chunk.BlobManifest) {
     put_u64(mut b, m.original_len)
     put_u32(mut b, m.data_shards)
     put_u32(mut b, m.parity_shards)
+    put_u64(mut b, m.stripe_bytes)
     put_u32(mut b, m.locations.len().to_u32())
     for i in 0u64..m.locations.len() {
         let loc = m.locations[i]
@@ -618,7 +620,7 @@ priv fn Store.encode_snapshot(this: Store) -> Vec<u8> {
     }
     let h = rs.blake3_128(payload)
     let out: Vec<u8> = Vec.with_capacity(20u64 + payload.len())
-    put_u32(mut out, META_MAGIC)
+    put_u32(mut out, META_MAGIC_V2)
     put_u64(mut out, h.lo)
     put_u64(mut out, h.hi)
     for i in 0u64..payload.len() { out.push(payload[i]) }
@@ -662,11 +664,12 @@ priv fn read_tags(d: [u8], mut pos: u64) -> Vec<s3xml.TagKV> fails { Error } {
     out
 }
 
-priv fn read_manifest(d: [u8], mut pos: u64) -> chunk.BlobManifest fails { Error } {
+priv fn read_manifest(d: [u8], mut pos: u64, has_stripe_bytes: bool) -> chunk.BlobManifest fails { Error } {
     let blob_id = read_str(d, mut pos)?
     let original_len = read_u64(d, mut pos)?
     let data_shards = read_u32(d, mut pos)?
     let parity_shards = read_u32(d, mut pos)?
+    let stripe_bytes = if has_stripe_bytes { read_u64(d, mut pos)? } else { 0u64 }
     let nloc = read_u32(d, mut pos)?.to_u64()
     let locs: Vec<chunk.ShardLocation> = Vec.with_capacity(nloc)
     for _ in 0u64..nloc {
@@ -676,14 +679,15 @@ priv fn read_manifest(d: [u8], mut pos: u64) -> chunk.BlobManifest fails { Error
         let checksum_hi = read_u64(d, mut pos)?
         locs.push(chunk.ShardLocation { shard_index, node_addr, checksum_lo, checksum_hi })
     }
-    chunk.BlobManifest { blob_id, original_len, data_shards, parity_shards, locations: locs }
+    chunk.BlobManifest { blob_id, original_len, data_shards, parity_shards, locations: locs, stripe_bytes }
 }
 
 priv fn Store.decode_snapshot(mut this: Store, raw: [u8]) fails { Error } {
     if raw.len() < 20u64 { fail Error.CorruptMeta }
     let pos = 0u64
     let magic = read_u32(raw, mut pos)?
-    if magic != META_MAGIC { fail Error.CorruptMeta }
+    if magic != META_MAGIC && magic != META_MAGIC_V2 { fail Error.CorruptMeta }
+    let has_stripe_bytes = magic == META_MAGIC_V2
     let lo = read_u64(raw, mut pos)?
     let hi = read_u64(raw, mut pos)?
     let payload = raw[20u64..raw.len()]
@@ -722,7 +726,7 @@ priv fn Store.decode_snapshot(mut this: Store, raw: [u8]) fails { Error } {
         let created_epoch_s = read_u64(payload, mut p)?.to_i64()
         let user_meta = read_tags(payload, mut p)?
         let tags = read_tags(payload, mut p)?
-        let manifest = read_manifest(payload, mut p)?
+        let manifest = read_manifest(payload, mut p, has_stripe_bytes)?
         objects.push(ObjectRecord {
             bucket, key, version_id, is_delete_marker, etag, size, content_type,
             cache_control, created_epoch_s, user_meta, tags, manifest,

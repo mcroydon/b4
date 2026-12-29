@@ -38,6 +38,8 @@ pub struct Config {
     pub storage_nodes: Vec<str>
     pub bloodpact_addrs: Vec<str>
     pub peer_tls: Option<chunk.PeerTlsConfig> = .None
+    pub stripe_bytes: u64 = chunk.DEFAULT_STRIPE_BYTES
+    pub scrub_interval_s: u64 = 60u64
 }
 
 pub struct RunError {
@@ -415,13 +417,18 @@ priv fn handle_s3_request(
 ) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let is_head = method == "HEAD"
 
-    // Built-in B4 health & telemetry endpoints.
+    // Built-in B4 health, telemetry & proactive scrubber endpoints.
     if raw_path == "/_b4/health" || raw_path == "/_b4/stats" {
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let mtls_flag = if config.peer_tls is .Some(_) { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
         return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head, head_content_length: .None }
+    }
+    if raw_path == "/_b4/scrub" && method == "POST" {
+        let rep = store.scrub_all()
+        let j = "{\"ok\":true,\"objects_scrubbed\":${rep.objects_scrubbed},\"shards_checked\":${rep.shards_checked},\"corrupt_shards\":${rep.corrupt_shards},\"repaired_shards\":${rep.repaired_shards}}\n"
+        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
     }
 
     let host_hdr = find_hdr(headers, "host")
@@ -876,6 +883,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
         parity_shards: config.parity_shards,
         storage_nodes: config.storage_nodes.clone(),
         peer_tls: config.peer_tls.clone(),
+        stripe_bytes: if config.stripe_bytes == 0u64 { chunk.DEFAULT_STRIPE_BYTES } else { config.stripe_bytes },
     }
     let store = engine.B4Store.open(chunk_cfg, config.bloodpact_addrs)
     let otel_rt = otel_from_env()
@@ -930,15 +938,25 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
     let req_seq = 1u64
+    let last_scrub_ns = std.sys.Clock.now()
 
-    let mode_lbl = if config.storage_nodes.is_empty() { "local(1+0)" } else { "rs(${config.data_shards}+${config.parity_shards},nodes=${config.storage_nodes.len()})" }
+    let mode_lbl = if config.storage_nodes.is_empty() { "local(1+0)" } else { "rs(${config.data_shards}+${config.parity_shards},nodes=${config.storage_nodes.len()},stripe=${chunk_cfg.stripe_bytes}B)" }
     let scheme_lbl = if tls_enabled { "https" } else { "http" }
-    std.sys.Stdio.eprintln("b4 ${rs.B4_VERSION} S3/R2 server listening on ${scheme_lbl}://${config.bind_host}:${config.bind_port} mode=${mode_lbl} bloodpact=${config.bloodpact_addrs.len()}")
+    std.sys.Stdio.eprintln("b4 ${rs.B4_VERSION} S3/R2 server listening on ${scheme_lbl}://${config.bind_host}:${config.bind_port} mode=${mode_lbl} scrub=${config.scrub_interval_s}s bloodpact=${config.bloodpact_addrs.len()}")
 
     while true {
         events.clear()
         let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
         let loop_now_ns = std.sys.Clock.now()
+
+        // Background continuous bit-rot scrubber: verify 1 object per interval (data + parity shards!).
+        if config.scrub_interval_s > 0u64 {
+            let interval_ns = config.scrub_interval_s * 1_000_000_000u64
+            if loop_now_ns >= last_scrub_ns + interval_ns {
+                last_scrub_ns = loop_now_ns
+                let _ = store.scrub_next_object()
+            }
+        }
 
         // Sweep timed-out TLS handshakes, Slowloris partial headers, idle keep-alive sockets & flush OTEL batches.
         for ci in 0u64..MAX_CONNS {

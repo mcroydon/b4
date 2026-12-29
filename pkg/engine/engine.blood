@@ -46,11 +46,22 @@ pub struct GetResult {
 }
 
 @derive(Copy)
+pub struct ScrubReport {
+    pub objects_scrubbed: u64
+    pub shards_checked: u64
+    pub corrupt_shards: u64
+    pub repaired_shards: u64
+}
+
 pub struct Stats {
     pub buckets: u64
     pub objects: u64
     pub total_bytes: u64
     pub rs_repairs_total: u64
+    pub scrub_runs_total: u64
+    pub scrub_shards_checked: u64
+    pub scrub_repairs_total: u64
+    pub stripe_bytes: u64
     pub data_shards: u32
     pub parity_shards: u32
     pub storage_nodes: u64
@@ -61,11 +72,23 @@ pub struct B4Store {
     pub chunk_config: chunk.Config
     pub meta_store: meta.Store
     pub rs_repairs_total: u64
+    pub scrub_cursor: u64
+    pub scrub_runs_total: u64
+    pub scrub_shards_checked: u64
+    pub scrub_repairs_total: u64
 }
 
 pub fn B4Store.open(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>) -> B4Store needs { std.sys.Fs } {
     let ms = meta.Store.open(chunk_config.data_dir, bloodpact_addrs)
-    B4Store { chunk_config: chunk_config.clone(), meta_store: ms, rs_repairs_total: 0u64 }
+    B4Store {
+        chunk_config: chunk_config.clone(),
+        meta_store: ms,
+        rs_repairs_total: 0u64,
+        scrub_cursor: 0u64,
+        scrub_runs_total: 0u64,
+        scrub_shards_checked: 0u64,
+        scrub_repairs_total: 0u64,
+    }
 }
 
 priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
@@ -101,10 +124,72 @@ pub fn B4Store.stats(this: B4Store) -> Stats {
         objects: active_objs,
         total_bytes: bytes,
         rs_repairs_total: this.rs_repairs_total,
+        scrub_runs_total: this.scrub_runs_total,
+        scrub_shards_checked: this.scrub_shards_checked,
+        scrub_repairs_total: this.scrub_repairs_total,
+        stripe_bytes: if this.chunk_config.stripe_bytes == 0u64 { chunk.DEFAULT_STRIPE_BYTES } else { this.chunk_config.stripe_bytes },
         data_shards: this.chunk_config.data_shards,
         parity_shards: this.chunk_config.parity_shards,
         storage_nodes: this.chunk_config.storage_nodes.len(),
         bloodpact_nodes: this.meta_store.bloodpact_addrs.len(),
+    }
+}
+
+/// Proactively scrubs the next active object in round-robin order (verifying ALL data + parity
+/// shards and healing silent bit-rot even on cold objects without client reads).
+pub fn B4Store.scrub_next_object(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let n = this.meta_store.objects.len()
+    if n == 0u64 {
+        return ScrubReport { objects_scrubbed: 0u64, shards_checked: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
+    }
+    let start = this.scrub_cursor % n
+    for step in 0u64..n {
+        let idx = (start + step) % n
+        if !this.meta_store.objects[idx].is_delete_marker {
+            this.scrub_cursor = (idx + 1u64) % n
+            let m = this.meta_store.objects[idx].manifest.clone()
+            let res = chunk.scrub_blob(this.chunk_config, m)
+            this.scrub_runs_total = this.scrub_runs_total + 1u64
+            this.scrub_shards_checked = this.scrub_shards_checked + res.checked_shards
+            this.scrub_repairs_total = this.scrub_repairs_total + res.repaired_shards
+            this.rs_repairs_total = this.rs_repairs_total + res.repaired_shards
+            return ScrubReport {
+                objects_scrubbed: 1u64,
+                shards_checked: res.checked_shards,
+                corrupt_shards: res.corrupt_shards,
+                repaired_shards: res.repaired_shards,
+            }
+        }
+    }
+    ScrubReport { objects_scrubbed: 0u64, shards_checked: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
+}
+
+/// Proactively scrubs every active object currently stored in `B4Store`.
+pub fn B4Store.scrub_all(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let scrubbed = 0u64
+    let checked = 0u64
+    let corrupt = 0u64
+    let repaired = 0u64
+    let n = this.meta_store.objects.len()
+    for i in 0u64..n {
+        if !this.meta_store.objects[i].is_delete_marker {
+            let m = this.meta_store.objects[i].manifest.clone()
+            let res = chunk.scrub_blob(this.chunk_config, m)
+            scrubbed = scrubbed + 1u64
+            checked = checked + res.checked_shards
+            corrupt = corrupt + res.corrupt_shards
+            repaired = repaired + res.repaired_shards
+        }
+    }
+    this.scrub_runs_total = this.scrub_runs_total + 1u64
+    this.scrub_shards_checked = this.scrub_shards_checked + checked
+    this.scrub_repairs_total = this.scrub_repairs_total + repaired
+    this.rs_repairs_total = this.rs_repairs_total + repaired
+    ScrubReport {
+        objects_scrubbed: scrubbed,
+        shards_checked: checked,
+        corrupt_shards: corrupt,
+        repaired_shards: repaired,
     }
 }
 

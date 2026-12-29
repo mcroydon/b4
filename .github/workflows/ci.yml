@@ -58,3 +58,6 @@ jobs:
 
       - name: Run v0.3.0 Chaos, Adversarial S3 Security, OpenTelemetry & Peer mTLS 1.3 suite
         run: python3 conformance/chaos_security_probe.py ./target/b4
+
+      - name: Run v0.3.1 Multi-Stripe 4 MiB RS & Background Bit-Rot Scrubber suite
+        run: python3 conformance/striping_scrub_probe.py ./target/b4

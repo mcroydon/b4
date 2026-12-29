@@ -60,7 +60,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("Usage:")
     out_ln("  b4 server  [--config b4.{toml,yml,json}] [--listen 127.0.0.1:9000] [--data ./data]")
     out_ln("             [--access-key AK] [--secret-key SK] [--tls-cert cert.pem --tls-key key.pem]")
-    out_ln("             [--nodes n1:p1,...] [--rs 4+2] [--bloodpact bp1:p1,...] [--domain s3.local] [--anon]")
+    out_ln("             [--nodes n1:p1,...] [--rs 4+2] [--stripe-bytes 4194304] [--scrub-interval-s 60]")
+    out_ln("             [--bloodpact bp1:p1,...] [--domain s3.local] [--anon]")
     out_ln("  b4 node    [--listen 127.0.0.1:9101] [--data ./node1] [--name node1]")
     out_ln("  b4 mb|rb|ls|cp|rm|stat ... [--endpoint 127.0.0.1:9000] [--access-key AK] [--secret-key SK]")
     out_ln("  b4 presign --host 127.0.0.1:9000 --path /bucket/key --access-key AK --secret-key SK [--expires 3600]")
@@ -222,6 +223,8 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let bloodpact_addrs = base.bloodpact_addrs.clone()
         let data_shards = base.data_shards
         let parity_shards = base.parity_shards
+        let stripe_bytes = base.stripe_bytes
+        let scrub_interval_s = base.scrub_interval_s
         let anon = base.allow_anonymous
         let tls_cert = base.tls_cert.clone()
         let tls_key = base.tls_key.clone()
@@ -252,6 +255,12 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
                 let (k, m) = parse_rs_spec(args[i + 1u64])
                 data_shards = k
                 parity_shards = m
+                i = i + 2u64
+            } else if args[i] == "--stripe-bytes" && i + 1u64 < args.len() {
+                stripe_bytes = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => chunk.DEFAULT_STRIPE_BYTES, std.Overflow { .. } => chunk.DEFAULT_STRIPE_BYTES }
+                i = i + 2u64
+            } else if args[i] == "--scrub-interval-s" && i + 1u64 < args.len() {
+                scrub_interval_s = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 60u64, std.Overflow { .. } => 60u64 }
                 i = i + 2u64
             } else if args[i] == "--tls-cert" && i + 1u64 < args.len() { tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--tls-key" && i + 1u64 < args.len() { tls_key = args[i + 1u64].clone(); i = i + 2u64 }
@@ -290,6 +299,8 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             storage_nodes,
             bloodpact_addrs,
             peer_tls,
+            stripe_bytes,
+            scrub_interval_s,
         }
         return try { server.run(cfg)? } catch {
             server.RunError { detail } => {

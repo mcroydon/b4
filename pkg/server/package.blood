@@ -4,7 +4,7 @@
 /// Tagging, CORS, Bucket Policies, Lifecycle, and R2 Public Buckets.
 Package {
     name: "server"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
