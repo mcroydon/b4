@@ -14,8 +14,15 @@
 - [x] `UploadPartCopy` (with `CopySourceRange`), `ListObjectVersions`, `ListMultipartUploads`, and Bucket Lifecycle (`GET`/`PUT`/`DELETE /bucket?lifecycle`)
 - [x] Embeddable zero-socket `pkg/engine` (`caps: [.Clock, .Fs, .Net]`) wired into `bloodmist` R2 Worker bindings
 
-## v0.3.0 — Performance Sweep, Security Review, `ceph/s3-tests` & OpenTelemetry
-- [ ] **Performance sweep:** Streaming multi-chunk striping (4 MiB stripes for multi-GB objects), SIMD/table-accelerated `GF(2^8)` multiplication, and `bsqlite` indexed metadata option
-- [ ] **Security review:** Adversarial S3 XML/SigV4/Range/Path-traversal/DoS audit + `ceph/s3-tests` (MIT) CI suite
-- [ ] Background continuous bit-rot scrubber & whole-node decommissioning/rebalancing via `bloodpact/pkg/swim`
-- [ ] OpenTelemetry OTLP tracing & metrics (`pkg/otel`)
+## v0.3.0 — Branchless GF(2^8) RS, Security Hardening, Chaos Suite, Peer mTLS 1.3 & OTEL ✅ (Current)
+- [x] **Branchless 256-byte row-table `GF(2^8)` Reed-Solomon multiplication (`pkg/rs`)**
+- [x] **Adversarial S3 HTTP security hardening (`pkg/server`):** CL+TE smuggling rejection (`400`), strict `Content-Length` conflict checks, `64 KiB` header cap (`431`), Slowloris idle sweep, CRLF sanitization, S3 key length/NUL validation, and `X-Content-Type-Options: nosniff`
+- [x] **Pure-Blood Peer mTLS 1.3 (`pkg/chunk/peer_mtls.blood`):** TLS 1.3 + `MTLS1`/`AUTH1` CA-verified mutual X.509 authentication between `b4 server` and `b4 node` daemons
+- [x] **OpenTelemetry OTLP/HTTP tracing (`pkg/server/otel.blood`):** W3C `traceparent` + OTLP/HTTP JSON span export
+- [x] **6-daemon 4+2 RS `SIGKILL` + bit-rot self-healing + security + OTEL + mTLS CI probe (`conformance/chaos_security_probe.py`)**
+
+## Next Priorities (v0.3.x Backlog)
+- [ ] **4 MiB Multi-Chunk Streaming Striping:** Stream multi-GB objects in bounded 4 MiB Cauchy RS stripes instead of buffering whole payloads in memory
+- [ ] **Background Continuous Bit-Rot Scrubber:** Periodic proactive shard BLAKE3 verification & online RS self-healing for cold objects even without client reads
+- [ ] **Whole-Node Decommissioning & Rebalancing:** Automatic shard re-replication via `bloodpact/pkg/swim` membership changes
+- [ ] **`bsqlite` Indexed Metadata Option & `ceph/s3-tests` (MIT) CI Suite**
