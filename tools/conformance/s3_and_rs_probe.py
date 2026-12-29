@@ -441,25 +441,45 @@ def run_tls_and_multikey_config_probe() -> int:
         ca_key = os.path.join(tmp, "ca_key.pem")
         ca_pem = os.path.join(tmp, "ca.pem")
         cert_pem = os.path.join(tmp, "cert.pem")
+        key_raw = os.path.join(tmp, "key_raw.pem")
         key_pem = os.path.join(tmp, "key.pem")
         csr_pem = os.path.join(tmp, "leaf.csr")
+        ca_cnf = os.path.join(tmp, "ca.cnf")
         ext_cfg = os.path.join(tmp, "leaf.ext")
+
+        # Portable OpenSSL + LibreSSL (macOS /usr/bin/openssl 3.3.6) X.509v3 CA + leaf cert generation.
+        with open(ca_cnf, "w") as cf:
+            cf.write(
+                "[req]\n"
+                "distinguished_name = dn\n"
+                "x509_extensions = v3_ca\n"
+                "prompt = no\n"
+                "[dn]\n"
+                "CN = B4-Test-CA\n"
+                "[v3_ca]\n"
+                "basicConstraints = critical,CA:TRUE\n"
+                "keyUsage = critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier = hash\n"
+            )
         subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "1",
-                "-subj", "/CN=B4-Test-CA",
-                "-addext", "basicConstraints=critical,CA:TRUE",
-                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                "-addext", "subjectKeyIdentifier=hash",
-            ],
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         subprocess.run(
-            [
-                "openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                "-nodes", "-keyout", key_pem, "-out", csr_pem, "-subj", "/CN=localhost",
-            ],
+            ["openssl", "req", "-x509", "-sha256", "-new", "-key", ca_key, "-out", ca_pem, "-days", "1", "-config", ca_cnf],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_raw],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        # Convert EC key to PKCS#8 `BEGIN PRIVATE KEY` (works identically on LibreSSL & OpenSSL 3).
+        subprocess.run(
+            ["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", key_raw, "-out", key_pem],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "req", "-new", "-key", key_pem, "-out", csr_pem, "-subj", "/CN=localhost"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         with open(ext_cfg, "w") as ef:
@@ -472,7 +492,7 @@ def run_tls_and_multikey_config_probe() -> int:
             )
         subprocess.run(
             [
-                "openssl", "x509", "-req", "-in", csr_pem, "-CA", ca_pem, "-CAkey", ca_key,
+                "openssl", "x509", "-req", "-sha256", "-in", csr_pem, "-CA", ca_pem, "-CAkey", ca_key,
                 "-CAcreateserial", "-out", cert_pem, "-days", "1", "-extfile", ext_cfg,
             ],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
