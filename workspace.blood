@@ -4,6 +4,7 @@ Workspace {
         "pkg/rs",
         "pkg/sigv4",
         "pkg/s3xml",
+        "pkg/config",
         "pkg/chunk",
         "pkg/meta",
         "pkg/engine",

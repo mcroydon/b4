@@ -458,6 +458,90 @@ pub fn Store.find_upload(this: Store, upload_id: str) -> Option<u64> {
     .None
 }
 
+/// Lists all object versions & delete markers in `bucket` matching `prefix` (`GET /bucket?versions`).
+pub fn Store.list_versions(this: Store, bucket: str, prefix: str, max_keys: u64) -> Vec<s3xml.VersionSummary> fails { Error } {
+    if this.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
+    let limit = if max_keys == 0u64 || max_keys > 1000u64 { 1000u64 } else { max_keys }
+    let out: Vec<s3xml.VersionSummary> = []
+    for i in 0u64..this.objects.len() {
+        let o = this.objects[i]
+        if o.bucket != bucket { continue }
+        if !prefix.is_empty() && !o.key.starts_with(prefix) { continue }
+        let is_latest = match this.find_latest_object(bucket, o.key) {
+            .Some(li) => li == i
+            .None => false
+        }
+        out.push(s3xml.VersionSummary {
+            key: o.key.clone(),
+            version_id: o.version_id.clone(),
+            is_latest,
+            is_delete_marker: o.is_delete_marker,
+            last_modified_iso: s3xml.format_iso8601_utc(o.created_epoch_s),
+            etag: o.etag.clone(),
+            size: o.size,
+        })
+        if out.len() >= limit { break }
+    }
+    out
+}
+
+/// Lists all active in-flight multipart uploads in `bucket` matching `prefix` (`GET /bucket?uploads`).
+pub fn Store.list_uploads(this: Store, bucket: str, prefix: str) -> Vec<s3xml.UploadSummary> fails { Error } {
+    if this.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
+    let out: Vec<s3xml.UploadSummary> = []
+    for i in 0u64..this.uploads.len() {
+        let u = this.uploads[i]
+        if u.bucket != bucket { continue }
+        if !prefix.is_empty() && !u.key.starts_with(prefix) { continue }
+        out.push(s3xml.UploadSummary {
+            key: u.key.clone(),
+            upload_id: u.upload_id.clone(),
+            initiated_iso: s3xml.format_iso8601_utc(u.created_epoch_s),
+        })
+    }
+    out
+}
+
+/// Expires objects in `bucket` matching enabled Lifecycle `<Rule>` expiration days at `now_s`.
+/// Returns expired `BlobManifest`s for chunk cleanup.
+pub fn Store.expire_lifecycle(mut this: Store, bucket: str, now_s: i64) -> Vec<chunk.BlobManifest> needs { std.sys.Fs } {
+    let .Some(bi) = this.find_bucket(bucket) else { return [] }
+    if this.buckets[bi].lifecycle_xml.is_empty() { return [] }
+    let rules = s3xml.parse_lifecycle_rules(this.buckets[bi].lifecycle_xml)
+    if rules.is_empty() { return [] }
+
+    let kept: Vec<ObjectRecord> = []
+    let expired: Vec<chunk.BlobManifest> = []
+    for i in 0u64..this.objects.len() {
+        let o = this.objects[i]
+        let drop_it = false
+        if o.bucket == bucket && !o.is_delete_marker {
+            for r in 0u64..rules.len() {
+                if rules[r].enabled && rules[r].expiration_days > 0u64 {
+                    if rules[r].prefix.is_empty() || o.key.starts_with(rules[r].prefix) {
+                        let age_s = now_s - o.created_epoch_s
+                        let max_age_s = (rules[r].expiration_days * 86400u64).to_i64()
+                        if age_s >= max_age_s {
+                            drop_it = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if drop_it {
+            expired.push(o.manifest.clone())
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    if !expired.is_empty() {
+        this.objects = kept
+        this.save()
+    }
+    expired
+}
+
 // ---------------------------------------------------------------------------
 // Atomic Binary Metadata Snapshot Codec (BLAKE3-128 Verified)
 // ---------------------------------------------------------------------------

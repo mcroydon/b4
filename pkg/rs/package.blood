@@ -2,7 +2,7 @@
 /// with per-shard BLAKE3-128 bit-rot detection and on-the-fly reconstruction.
 Package {
     name: "rs"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: []

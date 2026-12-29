@@ -1,0 +1,47 @@
+namespace config;
+
+test "detect_format recognizes toml, yml, yaml, json" {
+    assert detect_format("b4.toml")? == .Toml
+    assert detect_format("prod.YML")? == .Yaml
+    assert detect_format("prod.yaml")? == .Yaml
+    assert detect_format("b4.json")? == .Json
+}
+
+test "parse TOML config with sections and multi-key IAM" {
+    let src = "[server]\nlisten = \"0.0.0.0:9090\"\ndomain = \"r2.local\"\ndata_dir = \"/var/lib/b4\"\nregion = \"auto\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\n[storage]\ndata_shards = 4\nparity_shards = 2\nnodes = [\"127.0.0.1:9101\", \"127.0.0.1:9102\"]\n\n[consensus]\nbloodpact_addrs = [\"127.0.0.1:8101\"]\n\n[[keys]]\naccess_key = \"admin\"\nsecret_key = \"s3cr3t\"\nreadonly = false\n\n[[keys]]\naccess_key = \"reader\"\nsecret_key = \"r3ad\"\nreadonly = true\n"
+    let cfg = parse_config(src, .Toml)?
+    assert cfg.bind_host == "0.0.0.0"
+    assert cfg.bind_port == 9090u16
+    assert cfg.base_domain == "r2.local"
+    assert cfg.aws_region == "auto"
+    assert cfg.tls_cert == "cert.pem"
+    assert cfg.tls_key == "key.pem"
+    assert cfg.storage_nodes.len() == 2u64
+    assert cfg.bloodpact_addrs.len() == 1u64
+    assert cfg.keys.len() == 2u64
+    assert cfg.keys[0].access_key == "admin" && !cfg.keys[0].readonly
+    assert cfg.keys[1].access_key == "reader" && cfg.keys[1].readonly
+}
+
+test "parse YAML config with multi-key IAM" {
+    let src = "server:\n  listen: \"127.0.0.1:9001\"\n  domain: \"b4.test\"\n  allow_anonymous: true\nstorage:\n  data_shards: 4\n  parity_shards: 2\n  nodes:\n    - \"127.0.0.1:9201\"\n    - \"127.0.0.1:9202\"\nkeys:\n  - access_key: \"ak1\"\n    secret_key: \"sk1\"\n    readonly: true\n"
+    let cfg = parse_config(src, .Yaml)?
+    assert cfg.bind_port == 9001u16
+    assert cfg.base_domain == "b4.test"
+    assert cfg.allow_anonymous
+    assert cfg.storage_nodes.len() == 2u64
+    assert cfg.keys.len() == 1u64
+    assert cfg.keys[0].readonly
+}
+
+test "parse JSON config with multi-key IAM" {
+    let src = "{\"server\":{\"listen\":\"127.0.0.1:9002\",\"data_dir\":\"./jdata\"},\"storage\":{\"data_shards\":6,\"parity_shards\":3,\"nodes\":[\"127.0.0.1:9301\"]},\"keys\":[{\"access_key\":\"rw\",\"secret_key\":\"pw1\",\"readonly\":false},{\"access_key\":\"ro\",\"secret_key\":\"pw2\",\"readonly\":true}]}"
+    let cfg = parse_config(src, .Json)?
+    assert cfg.bind_port == 9002u16
+    assert cfg.data_dir == "./jdata"
+    assert cfg.data_shards == 6u32
+    assert cfg.parity_shards == 3u32
+    assert cfg.storage_nodes.len() == 1u64
+    assert cfg.keys.len() == 2u64
+    assert cfg.keys[1].access_key == "ro" && cfg.keys[1].readonly
+}

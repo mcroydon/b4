@@ -23,8 +23,11 @@ pub struct Config {
     pub base_domain: str
     pub access_key: str
     pub secret_key: str
+    pub keys: Vec<config.AccessKey>
     pub aws_region: str
     pub allow_anonymous: bool
+    pub tls_cert: str
+    pub tls_key: str
     pub data_dir: str
     pub data_shards: u32
     pub parity_shards: u32
@@ -40,11 +43,20 @@ priv struct HttpConn {
     alive: bool
     raw_fd: i32
     rx: std.bytes.Bytes
+    wire_rx: std.bytes.Bytes
+    wire_tx: std.bytes.Bytes
     sent_continue: bool
 }
 
 priv fn HttpConn.empty() -> HttpConn {
-    HttpConn { alive: false, raw_fd: -1i32, rx: std.bytes.Bytes.new(), sent_continue: false }
+    HttpConn {
+        alive: false,
+        raw_fd: -1i32,
+        rx: std.bytes.Bytes.new(),
+        wire_rx: std.bytes.Bytes.new(),
+        wire_tx: std.bytes.Bytes.new(),
+        sent_continue: false,
+    }
 }
 
 priv struct HttpResponse {
@@ -53,14 +65,23 @@ priv struct HttpResponse {
     extra_headers: str
     body: Vec<u8>
     is_head: bool
+    head_content_length: Option<u64>
 }
 
-priv fn close_conn(mut conns: Vec<HttpConn>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_conn(
+    mut conns: Vec<HttpConn>,
+    mut slot_tls: Vec<SlotTls>,
+    mut poll: std.sys.Poller,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
     if !conns[idx].alive { return }
     let rfd = conns[idx].raw_fd
     conns[idx].alive = false
     conns[idx].raw_fd = -1i32
     conns[idx].rx.clear()
+    conns[idx].wire_rx.clear()
+    slot_tls_replace(mut slot_tls[idx], SlotTls.Plain, mut conns[idx].wire_tx, false)
+    conns[idx].wire_tx.clear()
     conns[idx].sent_continue = false
     if rfd >= 0i32 {
         let _ = try { std.sys.Poll.deregister(mut poll, rfd)?; true } catch { std.sys.IoError { .. } => false }
@@ -102,16 +123,49 @@ priv fn send_vectored(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.s
     ok
 }
 
-priv fn send_response(raw_fd: i32, resp: HttpResponse, req_id: str, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if wire_tx.len() == 0u64 { return true }
+    let empty: [u8; 0] = []
+    let ok = send_vectored(raw_fd, wire_tx.view_of(), empty)
+    wire_tx.clear()
+    ok
+}
+
+priv fn send_raw_conn(
+    raw_fd: i32,
+    mut st: SlotTls,
+    mut wire_tx: std.bytes.Bytes,
+    head: [u8],
+    body: [u8],
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if slot_tls_is_plain(st) {
+        return send_vectored(raw_fd, head, body)
+    }
+    if !tls_seal_bytes(mut st, head, mut wire_tx) { return false }
+    if !body.is_empty() && !tls_seal_bytes(mut st, body, mut wire_tx) { return false }
+    flush_wire_tx(raw_fd, mut wire_tx)
+}
+
+priv fn send_response(
+    raw_fd: i32,
+    mut st: SlotTls,
+    mut wire_tx: std.bytes.Bytes,
+    resp: HttpResponse,
+    req_id: str,
+    keep_alive: bool,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
-    let clen = resp.body.len()
+    let clen = match resp.head_content_length {
+        .Some(n) => n
+        .None => resp.body.len()
+    }
     let ct_line = if resp.content_type.is_empty() { "" } else { "Content-Type: ${resp.content_type}\r\n" }
     let head = "HTTP/1.1 ${resp.status}\r\n${ct_line}Content-Length: ${clen}\r\nConnection: ${conn_hdr}\r\nx-amz-request-id: ${req_id}\r\nServer: B4/${rs.B4_VERSION}\r\n${resp.extra_headers}\r\n"
     let empty: [u8; 0] = []
     if resp.is_head || resp.body.is_empty() {
-        send_vectored(raw_fd, std.bytes.of_str(head), empty)
+        send_raw_conn(raw_fd, mut st, mut wire_tx, std.bytes.of_str(head), empty)
     } else {
-        send_vectored(raw_fd, std.bytes.of_str(head), resp.body)
+        send_raw_conn(raw_fd, mut st, mut wire_tx, std.bytes.of_str(head), resp.body)
     }
 }
 
@@ -123,6 +177,7 @@ priv fn s3_err(status: str, info: s3xml.ErrorInfo, is_head: bool) -> HttpRespons
         extra_headers: "",
         body: std.bytes.of_str(xml),
         is_head,
+        head_content_length: .None,
     }
 }
 
@@ -190,6 +245,33 @@ priv fn query_val(query: str, key: str) -> str {
     ""
 }
 
+priv fn effective_keys(config: Config) -> Vec<config.AccessKey> {
+    if !config.keys.is_empty() {
+        return config.keys.clone()
+    }
+    if !config.access_key.is_empty() {
+        return [config.AccessKey {
+            access_key: config.access_key.clone(),
+            secret_key: config.secret_key.clone(),
+            readonly: false,
+        }]
+    }
+    []
+}
+
+priv fn lookup_key(keys: Vec<config.AccessKey>, access_key: str) -> Option<config.AccessKey> {
+    for i in 0u64..keys.len() {
+        if sigv4.ct_eq_str(keys[i].access_key, access_key) {
+            return .Some(keys[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_write_method(method: str) -> bool {
+    method == "PUT" || method == "POST" || method == "DELETE"
+}
+
 priv fn verify_auth(
     config: Config,
     method: str,
@@ -200,16 +282,23 @@ priv fn verify_auth(
     is_public_get: bool,
     now_s: i64,
 ) -> Option<str> {
-    if config.allow_anonymous || config.access_key.is_empty() || is_public_get {
+    let keys = effective_keys(config)
+    if config.allow_anonymous || keys.is_empty() || is_public_get {
         return .None
     }
 
     // 1. Check Presigned URL query parameters first.
     if query_has(query, "X-Amz-Signature") {
+        let .Some(req_ak) = sigv4.extract_presigned_access_key(query) else {
+            return .Some("AuthorizationQueryParametersError")
+        }
+        let .Some(key_rec) = lookup_key(keys, req_ak) else {
+            return .Some("InvalidAccessKeyId")
+        }
         let res: Option<str> = try {
-            let parsed = sigv4.verify_presigned_request(method, path, query, headers, config.secret_key, now_s)?
-            if parsed.access_key != config.access_key {
-                .Some("InvalidAccessKeyId")
+            let _ = sigv4.verify_presigned_request(method, path, query, headers, key_rec.secret_key, now_s)?
+            if key_rec.readonly && is_write_method(method) {
+                .Some("AccessDenied")
             } else {
                 .None
             }
@@ -229,6 +318,20 @@ priv fn verify_auth(
     if auth_hdr.is_empty() {
         return .Some("AccessDenied")
     }
+    let pre_parsed_res: Result<sigv4.ParsedAuth, sigv4.Error> = try {
+        .Ok(sigv4.parse_authorization(auth_hdr)?)
+    } catch {
+        e => .Err(e)
+    }
+    let pre_parsed = match pre_parsed_res {
+        .Ok(p) => p
+        .Err(sigv4.Error.UnsupportedAlgorithm) => return .Some("InvalidArgument")
+        .Err(_) => return .Some("AuthorizationHeaderMalformed")
+    }
+    let .Some(key_rec) = lookup_key(keys, pre_parsed.access_key) else {
+        return .Some("InvalidAccessKeyId")
+    }
+
     let amz_date = find_hdr(headers, "x-amz-date")
     let payload_hdr = find_hdr(headers, "x-amz-content-sha256")
     let payload_hash = if payload_hdr.is_empty() {
@@ -237,8 +340,8 @@ priv fn verify_auth(
         payload_hdr
     }
 
-    // If client provided an explicit hex SHA-256 payload hash (not UNSIGNED-PAYLOAD / STREAMING), verify body hash!
-    if payload_hash != sigv4.UNSIGNED_PAYLOAD && payload_hash != sigv4.STREAMING_PAYLOAD {
+    // If client provided an explicit hex SHA-256 payload hash (not UNSIGNED-PAYLOAD or STREAMING-*), verify body hash!
+    if payload_hash != sigv4.UNSIGNED_PAYLOAD && !payload_hash.starts_with("STREAMING-") {
         let actual = sigv4.sha256_hex(body)
         if !sigv4.ct_eq_str(actual, ascii_lower(payload_hash)) {
             return .Some("XAmzContentSHA256Mismatch")
@@ -246,7 +349,7 @@ priv fn verify_auth(
     }
 
     try {
-        let parsed = sigv4.verify_header_request(sigv4.HeaderVerifyInput {
+        let _ = sigv4.verify_header_request(sigv4.HeaderVerifyInput {
             auth_header: auth_hdr,
             method: method.clone(),
             path: path.clone(),
@@ -254,10 +357,10 @@ priv fn verify_auth(
             headers: headers.clone(),
             amz_date,
             payload_hash,
-            secret: config.secret_key.clone(),
+            secret: key_rec.secret_key.clone(),
         })?
-        if parsed.access_key != config.access_key {
-            .Some("InvalidAccessKeyId")
+        if key_rec.readonly && is_write_method(method) {
+            .Some("AccessDenied")
         } else {
             .None
         }
@@ -287,8 +390,9 @@ priv fn handle_s3_request(
     // Built-in B4 health & telemetry endpoints.
     if raw_path == "/_b4/health" || raw_path == "/_b4/stats" {
         let st = store.stats()
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
-        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "", body: std.bytes.of_str(j), is_head }
+        let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "", body: std.bytes.of_str(j), is_head, head_content_length: .None }
     }
 
     let host_hdr = find_hdr(headers, "host")
@@ -315,8 +419,10 @@ priv fn handle_s3_request(
         .None => {}
     }
 
-    // Decode AWS chunked streaming payload if `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD`.
-    let body: Vec<u8> = if find_hdr(headers, "x-amz-content-sha256") == sigv4.STREAMING_PAYLOAD {
+    // Decode AWS chunked streaming payload (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, etc.).
+    let p_sha_hdr = find_hdr(headers, "x-amz-content-sha256")
+    let ce_hdr = ascii_lower(find_hdr(headers, "content-encoding"))
+    let body: Vec<u8> = if p_sha_hdr.starts_with("STREAMING-") || ce_hdr.contains("aws-chunked") {
         try { sigv4.decode_aws_chunked_payload(raw_body)? } catch {
             sigv4.Error.MalformedAwsChunked => return s3_err("400 Bad Request", s3xml.ErrorInfo { code: "IncompleteBody", message: "Malformed aws-chunked payload.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
             sigv4.Error.MalformedAuthHeader => return s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidRequest", message: "Invalid streaming payload.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
@@ -334,29 +440,73 @@ priv fn handle_s3_request(
     // 1. Service-level: GET / -> ListBuckets
     if bucket.is_empty() {
         if method == "GET" {
-            let owner = if config.access_key.is_empty() { "b4" } else { config.access_key.clone() }
+            let owner = if !config.keys.is_empty() {
+                config.keys[0].access_key.clone()
+            } else if !config.access_key.is_empty() {
+                config.access_key.clone()
+            } else {
+                "b4"
+            }
             let xml = s3xml.list_buckets_xml(owner, store.list_buckets())
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
         return s3_err("405 Method Not Allowed", s3xml.ErrorInfo { code: "MethodNotAllowed", message: "The specified method is not allowed against this resource.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
     }
 
     // 2. Bucket-level operations (key is empty)
     if key.is_empty() {
+        if query_has(query, "versions") && method == "GET" {
+            let prefix = query_val(query, "prefix")
+            let max_k_s = query_val(query, "max-keys")
+            let max_k = if max_k_s.is_empty() {
+                1000u64
+            } else {
+                try { std.num.parse_u64(max_k_s)? } catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
+            }
+            let vers = try { store.list_versions(bucket, prefix, max_k)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
+            let xml = s3xml.list_versions_xml(bucket, prefix, max_k, vers)
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
+        }
+        if query_has(query, "uploads") && method == "GET" {
+            let prefix = query_val(query, "prefix")
+            let ups = try { store.list_uploads(bucket, prefix)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
+            let xml = s3xml.list_multipart_uploads_xml(bucket, prefix, ups)
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
+        }
+        if query_has(query, "lifecycle") {
+            let .Some(bi) = store.meta_store.find_bucket(bucket) else {
+                return map_engine_err(.BucketNotFound, raw_path, req_id, is_head)
+            }
+            if method == "GET" {
+                if store.meta_store.buckets[bi].lifecycle_xml.is_empty() {
+                    return s3_err("404 Not Found", s3xml.ErrorInfo { code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
+                }
+                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(store.meta_store.buckets[bi].lifecycle_xml), is_head, head_content_length: .None }
+            } else if method == "PUT" {
+                store.meta_store.buckets[bi].lifecycle_xml = std.text.from_utf8_lossy(body)
+                store.meta_store.save()
+                let _ = store.apply_lifecycle(bucket, now_s)
+                return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
+            } else if method == "DELETE" {
+                store.meta_store.buckets[bi].lifecycle_xml = ""
+                store.meta_store.save()
+                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
+            }
+        }
         if query_has(query, "versioning") {
             let .Some(bi) = store.meta_store.find_bucket(bucket) else {
                 return map_engine_err(.BucketNotFound, raw_path, req_id, is_head)
             }
             if method == "GET" {
                 let xml = s3xml.versioning_xml(store.meta_store.buckets[bi].versioning)
-                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
             } else if method == "PUT" {
                 let statuses = s3xml.extract_tag_values(std.text.from_utf8_lossy(body), "Status")
                 if !statuses.is_empty() {
                     store.meta_store.buckets[bi].versioning = statuses[0].clone()
                     store.meta_store.save()
                 }
-                return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head }
+                return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
             }
         }
         if query_has(query, "cors") {
@@ -367,15 +517,15 @@ priv fn handle_s3_request(
                 if store.meta_store.buckets[bi].cors_xml.is_empty() {
                     return s3_err("404 Not Found", s3xml.ErrorInfo { code: "NoSuchCORSConfiguration", message: "The CORS configuration does not exist.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
                 }
-                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(store.meta_store.buckets[bi].cors_xml), is_head }
+                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(store.meta_store.buckets[bi].cors_xml), is_head, head_content_length: .None }
             } else if method == "PUT" {
                 store.meta_store.buckets[bi].cors_xml = std.text.from_utf8_lossy(body)
                 store.meta_store.save()
-                return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head }
+                return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
             } else if method == "DELETE" {
                 store.meta_store.buckets[bi].cors_xml = ""
                 store.meta_store.save()
-                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
             }
         }
         if query_has(query, "policy") {
@@ -386,18 +536,18 @@ priv fn handle_s3_request(
                 if store.meta_store.buckets[bi].policy_json.is_empty() {
                     return s3_err("404 Not Found", s3xml.ErrorInfo { code: "NoSuchBucketPolicy", message: "The bucket policy does not exist.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
                 }
-                return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "", body: std.bytes.of_str(store.meta_store.buckets[bi].policy_json), is_head }
+                return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "", body: std.bytes.of_str(store.meta_store.buckets[bi].policy_json), is_head, head_content_length: .None }
             } else if method == "PUT" {
                 let ptxt = std.text.from_utf8_lossy(body)
                 store.meta_store.buckets[bi].policy_json = ptxt.clone()
                 store.meta_store.buckets[bi].public_read = ptxt.contains("s3:GetObject") && ptxt.contains("\"*\"")
                 store.meta_store.save()
-                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
             } else if method == "DELETE" {
                 store.meta_store.buckets[bi].policy_json = ""
                 store.meta_store.buckets[bi].public_read = false
                 store.meta_store.save()
-                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+                return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
             }
         }
         if query_has(query, "delete") && method == "POST" {
@@ -424,21 +574,21 @@ priv fn handle_s3_request(
                 deleted.push(targets[ti].key.clone())
             }
             let xml = s3xml.delete_objects_result_xml(deleted)
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
         if method == "PUT" {
             try { store.create_bucket(bucket)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
-            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "Location: /${bucket}\r\n", body: [], is_head }
+            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "Location: /${bucket}\r\n", body: [], is_head, head_content_length: .None }
         }
         if method == "HEAD" {
             if store.meta_store.find_bucket(bucket).is_none() {
                 return map_engine_err(.BucketNotFound, raw_path, req_id, true)
             }
-            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "x-amz-bucket-region: ${config.aws_region}\r\n", body: [], is_head: true }
+            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "x-amz-bucket-region: ${config.aws_region}\r\n", body: [], is_head: true, head_content_length: .Some(0u64) }
         }
         if method == "DELETE" {
             try { store.delete_bucket(bucket)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
-            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
         }
         if method == "GET" {
             let prefix = query_val(query, "prefix")
@@ -474,7 +624,7 @@ priv fn handle_s3_request(
                 common_prefixes: page.common_prefixes,
             }
             let xml = if is_v2 { s3xml.list_objects_v2_xml(params) } else { s3xml.list_objects_v1_xml(params, start_after) }
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
         return s3_err("405 Method Not Allowed", s3xml.ErrorInfo { code: "MethodNotAllowed", message: "Method not allowed on bucket.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
     }
@@ -490,7 +640,7 @@ priv fn handle_s3_request(
         }
         let uid = try { store.create_multipart(bucket, key, opts)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
         let xml = s3xml.initiate_multipart_xml(bucket, key, uid)
-        return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+        return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
     }
 
     let upload_id = query_val(query, "uploadId")
@@ -498,19 +648,37 @@ priv fn handle_s3_request(
         if method == "PUT" {
             let pn_s = query_val(query, "partNumber")
             let pn = (try { std.num.parse_u64(pn_s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u32()
+            let copy_src = find_hdr(headers, "x-amz-copy-source")
+            if !copy_src.is_empty() {
+                let clean_src = sigv4.uri_decode(copy_src, false)
+                let (sb, sk) = s3xml.route_s3_target("", clean_src, "")
+                let copy_rng = find_hdr(headers, "x-amz-copy-source-range")
+                let etag = try {
+                    store.upload_part_copy(engine.CopyPartSpec {
+                        upload_id: upload_id.clone(),
+                        part_number: pn,
+                        src_bucket: sb,
+                        src_key: sk,
+                        copy_range: copy_rng,
+                    })?
+                } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
+                let xml = s3xml.copy_part_result_xml(etag, s3xml.format_iso8601_utc(now_s))
+                return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "ETag: \"${etag}\"\r\n", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
+            }
             let etag = try { store.upload_part(upload_id, pn, body)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
-            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "ETag: \"${etag}\"\r\n", body: [], is_head }
+            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "ETag: \"${etag}\"\r\n", body: [], is_head, head_content_length: .None }
         }
         if method == "POST" {
             let req_parts = s3xml.parse_complete_multipart(std.text.from_utf8_lossy(body))
             let res = try { store.complete_multipart(upload_id, req_parts)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
-            let loc = "http://${host_hdr}/${bucket}/${key}"
+            let scheme = if !config.tls_cert.is_empty() { "https" } else { "http" }
+            let loc = "${scheme}://${host_hdr}/${bucket}/${key}"
             let xml = s3xml.complete_multipart_xml(s3xml.CompleteMultipartInfo { location: loc, bucket, key, etag: res.etag.clone() })
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "ETag: \"${res.etag}\"\r\n", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "ETag: \"${res.etag}\"\r\n", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
         if method == "DELETE" {
             try { store.abort_multipart(upload_id)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
-            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
         }
         if method == "GET" {
             let .Some(ui) = store.meta_store.find_upload(upload_id) else {
@@ -528,7 +696,7 @@ priv fn handle_s3_request(
                 })
             }
             let xml = s3xml.list_parts_xml(up.bucket, up.key, up.upload_id, ps)
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
     }
 
@@ -539,15 +707,15 @@ priv fn handle_s3_request(
         }
         if method == "GET" {
             let xml = s3xml.tagging_xml(store.meta_store.objects[oi].tags)
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         } else if method == "PUT" {
             store.meta_store.objects[oi].tags = s3xml.parse_tagging(std.text.from_utf8_lossy(body))
             store.meta_store.save()
-            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head }
+            return HttpResponse { status: "200 OK", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
         } else if method == "DELETE" {
             store.meta_store.objects[oi].tags = []
             store.meta_store.save()
-            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head }
+            return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "", body: [], is_head, head_content_length: .None }
         }
     }
 
@@ -570,7 +738,7 @@ priv fn handle_s3_request(
             }
             let res = try { store.copy_object(engine.CopySpec { src_bucket: sb, src_key: sk, dst_bucket: bucket.clone(), dst_key: key.clone() }, replace_opt)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
             let xml = s3xml.copy_object_result_xml(res.etag, s3xml.format_iso8601_utc(now_s))
-            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "ETag: \"${res.etag}\"\r\n", body: std.bytes.of_str(xml), is_head }
+            return HttpResponse { status: "200 OK", content_type: "application/xml", extra_headers: "ETag: \"${res.etag}\"\r\n", body: std.bytes.of_str(xml), is_head, head_content_length: .None }
         }
 
         let opts = engine.PutOptions {
@@ -582,7 +750,7 @@ priv fn handle_s3_request(
         }
         let res = try { store.put_object(bucket, key, body, opts)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
         let vh = if !res.version_id.is_empty() { "x-amz-version-id: ${res.version_id}\r\n" } else { "" }
-        return HttpResponse { status: "200 OK", content_type: "", extra_headers: "ETag: \"${res.etag}\"\r\n${vh}", body: [], is_head }
+        return HttpResponse { status: "200 OK", content_type: "", extra_headers: "ETag: \"${res.etag}\"\r\n${vh}", body: [], is_head, head_content_length: .None }
     }
 
     if method == "HEAD" {
@@ -590,14 +758,11 @@ priv fn handle_s3_request(
         let rec = try { store.head_object(bucket, key, vid)? } catch { e => return map_engine_err(e, raw_path, req_id, true) }
         match s3xml.eval_conditionals(find_hdr(headers, "if-match"), find_hdr(headers, "if-none-match"), rec.etag) {
             .PreconditionFailed412 => return s3_err("412 Precondition Failed", s3xml.ErrorInfo { code: "PreconditionFailed", message: "Precondition failed.", resource: raw_path.clone(), request_id: req_id.clone() }, true)
-            .NotModified304 => return HttpResponse { status: "304 Not Modified", content_type: "", extra_headers: "ETag: \"${rec.etag}\"\r\n", body: [], is_head: true }
+            .NotModified304 => return HttpResponse { status: "304 Not Modified", content_type: "", extra_headers: "ETag: \"${rec.etag}\"\r\n", body: [], is_head: true, head_content_length: .Some(0u64) }
             .Proceed => {}
         }
         let extra = build_object_headers(rec)
-        let dummy_len_hdr = "Content-Length: ${rec.size}\r\n"
-        // Send HEAD directly with real object size via special body-less response; handle below by encoding header!
-        let _ = dummy_len_hdr
-        return HttpResponse { status: "200 OK", content_type: rec.content_type, extra_headers: "${extra}x-b4-head-size: ${rec.size}\r\n", body: Vec.filled(rec.size, 0u8), is_head: true }
+        return HttpResponse { status: "200 OK", content_type: rec.content_type, extra_headers: extra, body: [], is_head: true, head_content_length: .Some(rec.size) }
     }
 
     if method == "GET" {
@@ -606,20 +771,20 @@ priv fn handle_s3_request(
         let rec = got.record
         match s3xml.eval_conditionals(find_hdr(headers, "if-match"), find_hdr(headers, "if-none-match"), rec.etag) {
             .PreconditionFailed412 => return s3_err("412 Precondition Failed", s3xml.ErrorInfo { code: "PreconditionFailed", message: "Precondition failed.", resource: raw_path.clone(), request_id: req_id.clone() }, false)
-            .NotModified304 => return HttpResponse { status: "304 Not Modified", content_type: "", extra_headers: "ETag: \"${rec.etag}\"\r\n", body: [], is_head: false }
+            .NotModified304 => return HttpResponse { status: "304 Not Modified", content_type: "", extra_headers: "ETag: \"${rec.etag}\"\r\n", body: [], is_head: false, head_content_length: .None }
             .Proceed => {}
         }
         let extra = build_object_headers(rec)
         let range_hdr = find_hdr(headers, "range")
         match s3xml.parse_byte_range(range_hdr, got.data.len()) {
-            .None => return HttpResponse { status: "200 OK", content_type: rec.content_type, extra_headers: extra, body: got.data, is_head: false }
+            .None => return HttpResponse { status: "200 OK", content_type: rec.content_type, extra_headers: extra, body: got.data, is_head: false, head_content_length: .None }
             .Unsatisfiable => return s3_err("416 Range Not Satisfiable", s3xml.ErrorInfo { code: "InvalidRange", message: "Requested range not satisfiable.", resource: raw_path.clone(), request_id: req_id.clone() }, false)
             .Satisfiable { start, end_incl } => {
                 let slice_len = end_incl - start + 1u64
                 let sub: Vec<u8> = Vec.with_capacity(slice_len)
                 for i in start..(end_incl + 1u64) { sub.push(got.data[i]) }
                 let cr = "Content-Range: bytes ${start}-${end_incl}/${got.data.len()}\r\n"
-                return HttpResponse { status: "206 Partial Content", content_type: rec.content_type, extra_headers: "${extra}${cr}", body: sub, is_head: false }
+                return HttpResponse { status: "206 Partial Content", content_type: rec.content_type, extra_headers: "${extra}${cr}", body: sub, is_head: false, head_content_length: .None }
             }
         }
     }
@@ -629,7 +794,7 @@ priv fn handle_s3_request(
         let (dvid, is_dm) = try { store.delete_object(bucket, key, vid)? } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
         let dm_hdr = if is_dm { "x-amz-delete-marker: true\r\n" } else { "" }
         let vh = if !dvid.is_empty() { "x-amz-version-id: ${dvid}\r\n" } else { "" }
-        return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "${dm_hdr}${vh}", body: [], is_head }
+        return HttpResponse { status: "204 No Content", content_type: "", extra_headers: "${dm_hdr}${vh}", body: [], is_head, head_content_length: .None }
     }
 
     s3_err("405 Method Not Allowed", s3xml.ErrorInfo { code: "MethodNotAllowed", message: "The specified method is not allowed.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
@@ -650,8 +815,8 @@ priv fn build_object_headers(rec: meta.ObjectRecord) -> str {
     h
 }
 
-/// Runs the S3/R2 HTTP/1.1 server (`b4 server`).
-pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { RunError } {
+/// Runs the S3/R2 HTTP/1.1 (or native TLS 1.3 HTTPS) server (`b4 server`).
+pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { RunError } {
     let chunk_cfg = chunk.Config {
         data_dir: config.data_dir.clone(),
         data_shards: config.data_shards,
@@ -659,6 +824,19 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
         storage_nodes: config.storage_nodes.clone(),
     }
     let store = engine.B4Store.open(chunk_cfg, config.bloodpact_addrs)
+
+    let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()
+    let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
+        .Some(load_tls_server(config.tls_cert, config.tls_key)?)
+    } else {
+        .None
+    }
+    defer {
+        match move tls_srv_opt {
+            .Some(ts) => tls.TlsServer.close(move ts)
+            .None => {}
+        }
+    }
 
     let addr = try { std.sys.SocketAddr.parse_ip(config.bind_host, config.bind_port)? } catch {
         std.Malformed { .. } => fail RunError { detail: "invalid bind '${config.bind_host}:${config.bind_port}'" }
@@ -680,16 +858,42 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
     let _ = try { std.sys.Poll.register(mut poll, raw_l, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
 
     let conns: Vec<HttpConn> = Vec.with_capacity(MAX_CONNS)
-    for _ in 0u64..MAX_CONNS { conns.push(HttpConn.empty()) }
+    let slot_tls = Vec.new_linear<SlotTls>()
+    for _ in 0u64..MAX_CONNS {
+        conns.push(HttpConn.empty())
+        slot_tls.push_linear(SlotTls.Plain)
+    }
+    defer {
+        for i in 0u64..MAX_CONNS {
+            if conns[i].alive { close_conn(mut conns, mut slot_tls, mut poll, i) }
+        }
+        Vec.drain_with(move slot_tls) { move st =>
+            let scratch = std.bytes.Bytes.new()
+            slot_tls_close(move st, mut scratch, false)
+        }
+    }
+
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
     let req_seq = 1u64
 
     let mode_lbl = if config.storage_nodes.is_empty() { "local(1+0)" } else { "rs(${config.data_shards}+${config.parity_shards},nodes=${config.storage_nodes.len()})" }
-    std.sys.Stdio.eprintln("b4 ${rs.B4_VERSION} S3/R2 server listening on http://${config.bind_host}:${config.bind_port} mode=${mode_lbl} bloodpact=${config.bloodpact_addrs.len()}")
+    let scheme_lbl = if tls_enabled { "https" } else { "http" }
+    std.sys.Stdio.eprintln("b4 ${rs.B4_VERSION} S3/R2 server listening on ${scheme_lbl}://${config.bind_host}:${config.bind_port} mode=${mode_lbl} bloodpact=${config.bloodpact_addrs.len()}")
 
     while true {
         events.clear()
         let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        let loop_now_ns = std.sys.Clock.now()
+
+        // Drop timed-out TLS handshakes.
+        if tls_enabled {
+            for ci in 0u64..MAX_CONNS {
+                if conns[ci].alive && slot_tls_handshake_expired(slot_tls[ci], loop_now_ns) {
+                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                }
+            }
+        }
+
         for ei in 0u64..events.len() {
             let tok = events[ei].token.raw
             if tok == TOKEN_LISTENER {
@@ -699,9 +903,24 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                     let rfd = std.os.into_raw(move cfd)
                     let placed = for si in 0u64..MAX_CONNS {
                         if !conns[si].alive {
+                            let tls_ok = true
+                            if tls_srv_opt is .Some(ts) {
+                                match random_tls_seed32() {
+                                    .Some(seed) => {
+                                        let hs = ts.handshake(seed)
+                                        slot_tls_replace(mut slot_tls[si], SlotTls.Handshaking { hs: move hs, started_ns: loop_now_ns }, mut conns[si].wire_tx, false)
+                                    }
+                                    .None => { tls_ok = false }
+                                }
+                            } else {
+                                slot_tls_replace(mut slot_tls[si], SlotTls.Plain, mut conns[si].wire_tx, false)
+                            }
+                            if !tls_ok { break false }
                             conns[si].alive = true
                             conns[si].raw_fd = rfd
                             conns[si].rx.clear()
+                            conns[si].wire_rx.clear()
+                            conns[si].wire_tx.clear()
                             conns[si].sent_continue = false
                             let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
                             break true
@@ -717,17 +936,51 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                 if conns[si].alive {
                     let cf = std.os.from_raw(conns[si].raw_fd)
                     let closed = false
-                    while true {
-                        let n = try { std.sys.Net.recv(cf, mut conns[si].rx)? } catch {
-                            std.sys.IoError { kind, .. } => {
-                                if kind != .WouldBlock { closed = true }
-                                break
+                    if slot_tls_is_plain(slot_tls[si]) {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut conns[si].rx)? } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind != .WouldBlock { closed = true }
+                                    break
+                                }
                             }
+                            if n == 0u64 { closed = true; break }
+                            if conns[si].rx.len() > MAX_REQ_BODY + 16384u64 { closed = true; break }
                         }
-                        if n == 0u64 { closed = true; break }
-                        if conns[si].rx.len() > MAX_REQ_BODY + 16384u64 { closed = true; break }
+                    } else {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut conns[si].wire_rx)? } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind != .WouldBlock { closed = true }
+                                    break
+                                }
+                            }
+                            if n == 0u64 { closed = true; break }
+                            if conns[si].wire_rx.len() > MAX_REQ_BODY + 262_144u64 { closed = true; break }
+                        }
                     }
                     let _ = std.os.into_raw(move cf)
+
+                    if !slot_tls_is_plain(slot_tls[si]) {
+                        let (keep_tls, peer_eof) = tls_process_incoming(
+                            mut slot_tls[si],
+                            mut conns[si].wire_rx,
+                            mut conns[si].rx,
+                            MAX_REQ_BODY + 16384u64,
+                            mut conns[si].wire_tx,
+                        )
+                        if conns[si].wire_tx.len() > 0u64 {
+                            if !flush_wire_tx(conns[si].raw_fd, mut conns[si].wire_tx) {
+                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                continue
+                            }
+                        }
+                        if !keep_tls {
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            continue
+                        }
+                        if peer_eof { closed = true }
+                    }
 
                     // Process as many complete pipelined/keep-alive requests as available in rx.
                     while conns[si].alive {
@@ -739,29 +992,40 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                         // Support `Expect: 100-continue` immediately so boto3/aws-cli don't stall!
                         if !conns[si].sent_continue && ascii_lower(find_hdr(headers, "expect")) == "100-continue" {
                             let empty: [u8; 0] = []
-                            let _ = send_vectored(conns[si].raw_fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), empty)
+                            let _ = send_raw_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), empty)
                             conns[si].sent_continue = true
                         }
 
-                        let clen_s = find_hdr(headers, "content-length")
-                        let clen = if clen_s.is_empty() {
-                            0u64
+                        let te_chunked = ascii_lower(find_hdr(headers, "transfer-encoding")).contains("chunked")
+                        let (req_body, consumed_end): (Vec<u8>, u64) = if te_chunked {
+                            let .Some((decoded_ch, end_off)) = try_decode_http_chunked(view, hend, MAX_REQ_BODY) else {
+                                break
+                            }
+                            (decoded_ch, end_off)
                         } else {
-                            try { std.num.parse_u64(clen_s.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-                        }
-                        if clen > MAX_REQ_BODY {
-                            let _ = send_response(conns[si].raw_fd, s3_err("413 Payload Too Large", s3xml.ErrorInfo { code: "EntityTooLarge", message: "Proposed upload exceeds maximum allowed object size.", resource: "/", request_id: "b4" }, false), "b4", false)
-                            close_conn(mut conns, mut poll, si)
-                            break
-                        }
-                        if view.len() < hend + clen {
-                            break
+                            let clen_s = find_hdr(headers, "content-length")
+                            let clen = if clen_s.is_empty() {
+                                0u64
+                            } else {
+                                try { std.num.parse_u64(clen_s.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                            }
+                            if clen > MAX_REQ_BODY {
+                                let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("413 Payload Too Large", s3xml.ErrorInfo { code: "EntityTooLarge", message: "Proposed upload exceeds maximum allowed object size.", resource: "/", request_id: "b4" }, false), "b4", false)
+                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                break
+                            }
+                            if view.len() < hend + clen {
+                                break
+                            }
+                            let rb: Vec<u8> = Vec.with_capacity(clen)
+                            for bi in hend..(hend + clen) { rb.push(view[bi]) }
+                            (rb, hend + clen)
                         }
 
                         let lines = hstr.split("\r\n")
                         let rparts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
                         if rparts.len() < 2u64 {
-                            close_conn(mut conns, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
                             break
                         }
                         let method = rparts[0]
@@ -771,30 +1035,85 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                         let query = if qsplit.len() > 1u64 { qsplit[1] } else { "" }
                         let keep_alive = ascii_lower(find_hdr(headers, "connection")) != "close"
 
-                        let req_body: Vec<u8> = Vec.with_capacity(clen)
-                        for bi in hend..(hend + clen) { req_body.push(view[bi]) }
-                        conns[si].rx.consume(hend + clen)
+                        conns[si].rx.consume(consumed_end)
                         conns[si].sent_continue = false
 
                         let rid = "b4-${req_seq}"
                         req_seq = req_seq + 1u64
                         let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
                         let resp = handle_s3_request(mut store, config, method, path, query, headers, req_body, rid, now_s)
-                        let sent_ok = send_response(conns[si].raw_fd, resp, rid, keep_alive)
+                        let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, rid, keep_alive)
                         if !sent_ok || !keep_alive {
-                            close_conn(mut conns, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
                             break
                         }
                     }
 
                     if closed && conns[si].alive {
-                        close_conn(mut conns, mut poll, si)
+                        close_conn(mut conns, mut slot_tls, mut poll, si)
                     }
                 }
             }
         }
     }
     0u8
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    .None
+}
+
+/// Decodes a complete HTTP/1.1 `Transfer-Encoding: chunked` body starting at `start`.
+/// Returns `.None` if more bytes are still needed from the wire.
+priv fn try_decode_http_chunked(buf: [u8], start: u64, max_bytes: u64) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let pos = start
+    let n = buf.len()
+    while true {
+        if pos + 2u64 > n { return .None }
+        let crlf_opt: Option<u64> = for i in pos..(n - 1u64) {
+            if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(crlf) = crlf_opt else { return .None }
+        let sz = 0u64
+        let saw_hex = false
+        for i in pos..crlf {
+            let c = buf[i]
+            if c == 59u8 || c == 32u8 || c == 9u8 { break }
+            let .Some(d) = hex_digit(c) else { return .None }
+            saw_hex = true
+            sz = (sz << 4u64) | d
+            if sz > max_bytes { return .None }
+        }
+        if !saw_hex { return .None }
+        pos = crlf + 2u64
+        if sz == 0u64 {
+            // Consume optional trailer header lines until final empty CRLF.
+            while true {
+                if pos + 2u64 > n { return .None }
+                if buf[pos] == 13u8 && buf[pos + 1u64] == 10u8 {
+                    return .Some((out, pos + 2u64))
+                }
+                let t_end: Option<u64> = for i in pos..(n - 1u64) {
+                    if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { break .Some(i) }
+                } else {
+                    .None
+                }
+                let .Some(te) = t_end else { return .None }
+                pos = te + 2u64
+            }
+        }
+        if pos + sz + 2u64 > n { return .None }
+        if out.len() + sz > max_bytes { return .None }
+        for bi in pos..(pos + sz) { out.push(buf[bi]) }
+        pos = pos + sz + 2u64
+    }
+    .None
 }
 
 priv fn find_crlf2(buf: [u8]) -> Option<u64> {

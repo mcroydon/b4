@@ -1,0 +1,315 @@
+/// Live cluster TUI dashboard (`b4 --top --target 127.0.0.1:9000`) built on Blood `tui` + `ui.tokens`.
+namespace b4;
+
+priv const TOP_POLL_NS: u64 = 500_000_000u64
+priv const KEY_Q: u32 = 113u32
+priv const KEY_UPPER_Q: u32 = 81u32
+priv const KEY_C: u32 = 99u32
+priv const KEY_R: u32 = 114u32
+
+@derive(Copy)
+pub enum TopMsg {
+    Noop
+}
+
+pub struct TopState {
+    pub target: str
+    pub connected: bool
+    pub version: str
+    pub tls_enabled: bool
+    pub buckets: u64
+    pub objects: u64
+    pub total_bytes: u64
+    pub rs_repairs_total: u64
+    pub data_shards: u64
+    pub parity_shards: u64
+    pub storage_nodes: u64
+    pub bloodpact_nodes: u64
+    pub bytes_history: Vec<u64>
+    pub notice: str
+}
+
+pub fn TopState.new(target: str) -> TopState {
+    TopState {
+        target: target.clone(),
+        connected: false,
+        version: "-",
+        tls_enabled: false,
+        buckets: 0u64,
+        objects: 0u64,
+        total_bytes: 0u64,
+        rs_repairs_total: 0u64,
+        data_shards: 4u64,
+        parity_shards: 2u64,
+        storage_nodes: 0u64,
+        bloodpact_nodes: 0u64,
+        bytes_history: [],
+        notice: "live (500ms refresh) — q quit, r refresh",
+    }
+}
+
+pub fn TopState.apply_stats_json(mut st: TopState, json_text: str) {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    let ok = try {
+        if !(cur.kind()? is .Object) { return }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            if k == "version" && (vk is .Str) { st.version = f.value.as_str()? }
+            else if k == "tls" && (vk is .Bool) { st.tls_enabled = f.value.as_bool()? }
+            else if k == "buckets" && (vk is .Number) { st.buckets = f.value.as_i64()?.to_u64() }
+            else if k == "objects" && (vk is .Number) { st.objects = f.value.as_i64()?.to_u64() }
+            else if k == "total_bytes" && (vk is .Number) { st.total_bytes = f.value.as_i64()?.to_u64() }
+            else if k == "rs_repairs_total" && (vk is .Number) { st.rs_repairs_total = f.value.as_i64()?.to_u64() }
+            else if k == "data_shards" && (vk is .Number) { st.data_shards = f.value.as_i64()?.to_u64() }
+            else if k == "parity_shards" && (vk is .Number) { st.parity_shards = f.value.as_i64()?.to_u64() }
+            else if k == "storage_nodes" && (vk is .Number) { st.storage_nodes = f.value.as_i64()?.to_u64() }
+            else if k == "bloodpact_nodes" && (vk is .Number) { st.bloodpact_nodes = f.value.as_i64()?.to_u64() }
+        }
+        true
+    } catch {
+        e => {
+            st.notice = "stats JSON error at byte ${e.at}"
+            false
+        }
+    }
+    if ok {
+        st.connected = true
+        st.bytes_history.push(st.total_bytes)
+        if st.bytes_history.len() > 32u64 {
+            let kept: Vec<u64> = []
+            for i in (st.bytes_history.len() - 32u64)..st.bytes_history.len() { kept.push(st.bytes_history[i]) }
+            st.bytes_history = kept
+        }
+    }
+}
+
+priv fn poll_b4_stats(mut st: TopState, host: str, port: u16) needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => { st.connected = false; return } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 300_000_000i64 }))? } catch {
+        std.sys.IoError { .. } => { st.connected = false; st.notice = "reconnecting..."; return }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /_b4/stats HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { st.connected = false; return }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 || rx.len() > 16384u64 { break }
+    }
+    let view = rx.view_of()
+    let body_start: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                break .Some(i + 4u64)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    match body_start {
+        .Some(off) => {
+            let body = std.text.from_utf8_lossy(view[off..view.len()])
+            st.apply_stats_json(body)
+            st.notice = "live (500ms refresh) — q quit, r refresh"
+        }
+        .None => { st.connected = false; st.notice = "bad response" }
+    }
+}
+
+priv fn format_bytes(b: u64) -> str {
+    if b >= 1_073_741_824u64 { "${b / 1_073_741_824u64} GiB" }
+    else if b >= 1_048_576u64 { "${b / 1_048_576u64} MiB" }
+    else if b >= 1024u64 { "${b / 1024u64} KiB" }
+    else { "${b} B" }
+}
+
+priv fn draw_kpi(mut v: tui.View<TopMsg>, label: str, value: str, fg: ui.tokens.PackedColor) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(value, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+pub fn draw_b4_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
+    let th = v.theme()
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        gap: 1u8,
+        padding: tui.Insets.xy(1u8, 0u8),
+    }) { mut v =>
+        v.row(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text("b4 --top", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
+                let proto = if st.tls_enabled { "TLS 1.3" } else { "HTTP/1.1" }
+                v.text(proto, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            }
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text_untrusted(st.target, tui.TextOptions { foreground: th.accent.foreground })
+                if st.connected {
+                    v.text("ONLINE", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+                } else {
+                    v.text("OFFLINE", tui.TextOptions { foreground: th.danger.foreground, bold: true })
+                }
+            }
+        }
+
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "BUCKETS", "${st.buckets}", th.accent.foreground)
+                draw_kpi(mut v, "OBJECTS", "${st.objects}", th.text.foreground)
+                draw_kpi(mut v, "STORED", format_bytes(st.total_bytes), th.ok.foreground)
+                draw_kpi(mut v, "RS PROFILE", "${st.data_shards}+${st.parity_shards}", th.accent.foreground)
+                draw_kpi(mut v, "RS REPAIRS", "${st.rs_repairs_total}", if st.rs_repairs_total > 0u64 { th.ok.foreground } else { th.quiet.foreground })
+            }
+        }
+
+        v.col(tui.Box {
+            width: .Fill,
+            height: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.text("CLUSTER TOPOLOGY", tui.TextOptions { foreground: th.title.foreground, bold: true })
+            let mode_str = if st.storage_nodes == 0u64 {
+                "Single-node local atomic blob store (1+0)"
+            } else {
+                "Distributed Cauchy GF(2^8) Reed-Solomon (${st.data_shards}+${st.parity_shards}) across ${st.storage_nodes} b4 storage daemons"
+            }
+            v.text(mode_str, tui.TextOptions { foreground: th.text.foreground })
+            let bp_str = if st.bloodpact_nodes == 0u64 {
+                "Metadata: BLAKE3-verified local atomic snapshot (b4.meta)"
+            } else {
+                "Metadata: bloodpact Multi-VSR + PAR consensus (${st.bloodpact_nodes} replicas)"
+            }
+            v.text(bp_str, tui.TextOptions { foreground: th.accent.foreground })
+            v.text(st.notice, tui.TextOptions { foreground: th.quiet.foreground })
+        }
+    }
+}
+
+pub fn run_top_dashboard(host: str, port: u16) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: true,
+        probes: true,
+        tick_ms: 500u64,
+        title: "b4 --top",
+    }
+    let host_term = tui.open_host(run_cfg)
+    if !host_term.is_tty() {
+        let _ = host_term.close()
+        std.sys.Stdio.eprintln("b4 --top: stdout/stdin is not an interactive terminal (TTY)")
+        return 1u8
+    }
+    defer { let _ = host_term.close() }
+
+    let wch = terminal.WakeChannel.open()
+    defer { wch.close() }
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("b4 --top: failed to open terminal wake channel")
+        return 1u8
+    }
+
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<TopMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(host_term.size())
+
+    let st = TopState.new("${host}:${port}")
+    poll_b4_stats(mut st, host, port)
+    let now_ns = std.sys.Clock.now()
+    let next_poll_ns = now_ns + TOP_POLL_NS
+
+    let _ = rt.render(now_ns) { mut v => draw_b4_dashboard(st, mut v) }
+    let _ = rt.flush(mut host_term)
+
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let running = true
+
+    while running {
+        let deadline = rt.keys.wait_deadline(next_poll_ns)
+        let wait_until = if deadline < next_poll_ns { deadline } else { next_poll_ns }
+        let n = rt.poll_host(mut host_term, wch, wait_until, mut scratch)
+        let step_now = std.sys.Clock.now()
+        let need_redraw = false
+        let need_refresh = false
+
+        if n > 0i32 {
+            events.clear()
+            rt.step_host_bytes(scratch[0..n.to_u64()], host_term.last_read_was_report(), step_now, mut events)
+            for i in 0u64..events.len() {
+                match events[i] {
+                    .Resize { cols, rows, width: _, height: _, inband: _ } => {
+                        rt.resize(cols.to_u16(), rows.to_u16())
+                        need_redraw = true
+                    }
+                    .Key { code, mods, kind, key: _, us_key: _ } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        let is_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        if code == KEY_Q || code == KEY_UPPER_Q || code == terminal.KEY_ESCAPE || (is_ctrl && code == KEY_C) {
+                            running = false
+                            break
+                        } else if code == KEY_R {
+                            need_refresh = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        } else if n < 0i32 {
+            running = false
+        }
+
+        let after_now = std.sys.Clock.now()
+        if running && (need_refresh || after_now >= next_poll_ns) {
+            poll_b4_stats(mut st, host, port)
+            next_poll_ns = after_now + TOP_POLL_NS
+            need_redraw = true
+        }
+        if running && need_redraw {
+            rt.note_host_size(host_term.size())
+            let _ = rt.render(after_now) { mut v => draw_b4_dashboard(st, mut v) }
+            let _ = rt.flush(mut host_term)
+        }
+    }
+    0u8
+}
+
+test "b4 --top parses /_b4/stats JSON and renders cleanly via tui.TestApp" {
+    let st = TopState.new("127.0.0.1:9000")
+    st.apply_stats_json("{\"ok\":true,\"version\":\"0.2.0\",\"tls\":true,\"buckets\":3,\"objects\":42,\"total_bytes\":2097152,\"rs_repairs_total\":2,\"data_shards\":4,\"parity_shards\":2,\"storage_nodes\":6,\"bloodpact_nodes\":3}")
+    assert st.connected
+    assert st.tls_enabled
+    assert st.buckets == 3u64 && st.objects == 42u64 && st.rs_repairs_total == 2u64
+    let app = tui.TestApp.new<TopMsg>(100u16, 22u16)
+    let _ = app.draw { mut v => draw_b4_dashboard(st, mut v) }
+    assert app.contains("b4 --top")
+    assert app.contains("TLS 1.3")
+    assert app.contains("ONLINE")
+    assert app.contains("4+2")
+    assert app.contains("2 MiB")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}

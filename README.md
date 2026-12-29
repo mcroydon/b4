@@ -17,11 +17,13 @@
 ```
 
 ## Highlights
-- **Real AWS SDK Compatibility (`boto3` verified):**
-  - Full **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)**: Authorization header, **Presigned URLs** (`GET`/`PUT`), `UNSIGNED-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `Expect: 100-continue`, path-style & virtual-hosted-style addressing.
-  - **Buckets:** `ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`, `Versioning`, `CORS`, `BucketPolicy` (with R2-style public read buckets).
+- **Real AWS SDK Compatibility (`boto3` verified over HTTP & TLS 1.3 HTTPS):**
+  - Full **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)**: Authorization header, **Presigned URLs** (`GET`/`PUT`), `UNSIGNED-PAYLOAD`, `STREAMING-*` (`Transfer-Encoding: chunked` + aws-chunked), `Expect: 100-continue`, multi-key IAM (`readonly` enforcement), path-style & virtual-hosted-style addressing.
+  - **Native TLS 1.3 (`pkg/tls`) & Multi-Format Configs (`.toml`, `.yml`/`.yaml`, `.json`):** Zero-FFI pure-Blood HTTPS listener with PEM key zeroization.
+  - **Buckets:** `ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`, `Versioning`, `ListObjectVersions`, `CORS`, `BucketPolicy` (with R2-style public read buckets), `Lifecycle`.
   - **Objects:** `PutObject` (`Content-MD5`, `If-None-Match: *`, `x-amz-meta-*`, `Content-Type`, `Cache-Control`), `GetObject` (`Range` `206`, `If-Match`, `If-None-Match`), `HeadObject`, `DeleteObject`, batch `DeleteObjects`, `CopyObject`, `ObjectTagging`, `ListObjectsV2` (`prefix`, `delimiter`, `CommonPrefixes`, `ContinuationToken`) & `ListObjects` v1.
-  - **Multipart Uploads:** `CreateMultipartUpload`, `UploadPart`, `ListParts`, `CompleteMultipartUpload` (exact S3 composite `-<N>` ETag), `AbortMultipartUpload`.
+  - **Multipart Uploads:** `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy` (`CopySourceRange`), `ListParts`, `ListMultipartUploads`, `CompleteMultipartUpload` (exact S3 composite `-<N>` ETag), `AbortMultipartUpload`.
+- **Built-in S3 CLI & Live Cluster TUI:** `b4 mb`, `b4 rb`, `b4 ls`, `b4 cp`, `b4 rm`, `b4 stat`, `b4 presign`, and `b4 --top`!
 - **Day-1 `4+2` Cauchy Reed-Solomon Erasure Coding (`pkg/rs`, `caps: []`):**
   - Systematic `GF(2^8)` Cauchy matrix — zero decode overhead on healthy reads; survives **any 2 dead or bit-flipped storage daemons** with only 1.5× storage overhead; automatically detects silent bit-rot via per-shard BLAKE3-128 checksums and heals corrupted shards on disk on the fly!
 
@@ -46,12 +48,18 @@ done
 ./target/b4 server --listen 127.0.0.1:9000 --data ./gw --rs 4+2 \
   --nodes 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103,127.0.0.1:9104,127.0.0.1:9105,127.0.0.1:9106
 
-# 4. Run live boto3 S3 conformance & 6-daemon 4+2 RS chaos probe
+# 4. Use built-in SigV4 S3 CLI or live cluster dashboard
+./target/b4 mb assets
+./target/b4 cp ./README.md b4://assets/README.md
+./target/b4 ls b4://assets/
+./target/b4 --top --target 127.0.0.1:9000
+
+# 5. Run live boto3 S3 conformance, TLS 1.3, CLI & 6-daemon 4+2 RS chaos probe
 .cache/venv/bin/python3 tools/conformance/s3_and_rs_probe.py
 ```
 
 ## Roadmap
-See [ROADMAP.md](ROADMAP.md) — next up: `.toml`/`.yml`/`.json` configs, TLS 1.3 (`pkg/tls`), built-in `b4 mb/ls/cp/rm/stat` CLI & `b4 --top` TUI, `bloodmist` zero-socket R2 Worker bindings, `ceph/s3-tests`, performance sweep, security review, and OpenTelemetry (`pkg/otel`).
+See [ROADMAP.md](ROADMAP.md) — next up in `v0.3.0`: streaming multi-chunk striping (4 MiB stripes), `ceph/s3-tests` CI suite, performance sweep, adversarial security audit, background bit-rot scrubber, and OpenTelemetry (`pkg/otel`).
 
 ## License
 MIT — Copyright (c) 2026 Matt Croydon.

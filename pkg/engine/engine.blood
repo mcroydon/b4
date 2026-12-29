@@ -251,6 +251,50 @@ pub fn B4Store.list_objects(this: B4Store, q: meta.ListQuery) -> meta.ListPage f
     try { this.meta_store.list_objects(q)? } catch { e => fail map_meta_err(e) }
 }
 
+pub fn B4Store.list_versions(this: B4Store, bucket: str, prefix: str, max_keys: u64) -> Vec<s3xml.VersionSummary> fails { Error } {
+    try { this.meta_store.list_versions(bucket, prefix, max_keys)? } catch { e => fail map_meta_err(e) }
+}
+
+pub fn B4Store.list_uploads(this: B4Store, bucket: str, prefix: str) -> Vec<s3xml.UploadSummary> fails { Error } {
+    try { this.meta_store.list_uploads(bucket, prefix)? } catch { e => fail map_meta_err(e) }
+}
+
+pub fn B4Store.apply_lifecycle(mut this: B4Store, bucket: str, now_s: i64) -> u64 needs { std.sys.Fs, std.sys.Net } {
+    let expired = this.meta_store.expire_lifecycle(bucket, now_s)
+    for i in 0u64..expired.len() {
+        chunk.delete_blob(this.chunk_config, expired[i])
+    }
+    expired.len()
+}
+
+pub struct CopyPartSpec {
+    pub upload_id: str
+    pub part_number: u32
+    pub src_bucket: str
+    pub src_key: str
+    pub copy_range: str
+}
+
+/// Implements S3 `UploadPartCopy` (`PUT /bucket/key?partNumber=N&uploadId=U` + `x-amz-copy-source`).
+pub fn B4Store.upload_part_copy(
+    mut this: B4Store,
+    spec: CopyPartSpec,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    let got = this.get_object(spec.src_bucket, spec.src_key, "")?
+    if spec.copy_range.trim().is_empty() {
+        return this.upload_part(spec.upload_id, spec.part_number, got.data)?
+    }
+    match s3xml.parse_byte_range(spec.copy_range, got.data.len()) {
+        .None => this.upload_part(spec.upload_id, spec.part_number, got.data)?
+        .Unsatisfiable => fail Error.InvalidRange
+        .Satisfiable { start, end_incl } => {
+            let sub: Vec<u8> = Vec.with_capacity(end_incl - start + 1u64)
+            for i in start..(end_incl + 1u64) { sub.push(got.data[i]) }
+            this.upload_part(spec.upload_id, spec.part_number, sub)?
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Multipart Uploads (`CreateMultipartUpload`, `UploadPart`, `Complete`, `Abort`, `ListParts`)
 // ---------------------------------------------------------------------------

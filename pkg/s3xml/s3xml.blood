@@ -23,6 +23,29 @@ pub struct PartSummary {
     pub size: u64
 }
 
+pub struct VersionSummary {
+    pub key: str
+    pub version_id: str
+    pub is_latest: bool
+    pub is_delete_marker: bool
+    pub last_modified_iso: str
+    pub etag: str
+    pub size: u64
+}
+
+pub struct UploadSummary {
+    pub key: str
+    pub upload_id: str
+    pub initiated_iso: str
+}
+
+pub struct LifecycleRule {
+    pub id: str
+    pub prefix: str
+    pub enabled: bool
+    pub expiration_days: u64
+}
+
 pub struct TagKV {
     pub key: str
     pub value: str
@@ -272,6 +295,56 @@ pub fn copy_object_result_xml(etag: str, last_modified_iso: str) -> str {
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult xmlns=\"${S3_XMLNS}\"><LastModified>${xml_escape(last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(etag)}&quot;</ETag></CopyObjectResult>\n"
 }
 
+pub fn copy_part_result_xml(etag: str, last_modified_iso: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyPartResult xmlns=\"${S3_XMLNS}\"><LastModified>${xml_escape(last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(etag)}&quot;</ETag></CopyPartResult>\n"
+}
+
+pub fn list_versions_xml(bucket: str, prefix: str, max_keys: u64, versions: Vec<VersionSummary>) -> str {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListVersionsResult xmlns=\"${S3_XMLNS}\"><Name>${xml_escape(bucket)}</Name><Prefix>${xml_escape(prefix)}</Prefix><MaxKeys>${max_keys}</MaxKeys><IsTruncated>false</IsTruncated>"
+    for i in 0u64..versions.len() {
+        let v = versions[i]
+        let latest = if v.is_latest { "true" } else { "false" }
+        let vid = if v.version_id.is_empty() { "null" } else { v.version_id.clone() }
+        if v.is_delete_marker {
+            body = "${body}<DeleteMarker><Key>${xml_escape(v.key)}</Key><VersionId>${xml_escape(vid)}</VersionId><IsLatest>${latest}</IsLatest><LastModified>${xml_escape(v.last_modified_iso)}</LastModified></DeleteMarker>"
+        } else {
+            body = "${body}<Version><Key>${xml_escape(v.key)}</Key><VersionId>${xml_escape(vid)}</VersionId><IsLatest>${latest}</IsLatest><LastModified>${xml_escape(v.last_modified_iso)}</LastModified><ETag>&quot;${xml_escape(v.etag)}&quot;</ETag><Size>${v.size}</Size><StorageClass>STANDARD</StorageClass></Version>"
+        }
+    }
+    "${body}</ListVersionsResult>\n"
+}
+
+pub fn list_multipart_uploads_xml(bucket: str, prefix: str, uploads: Vec<UploadSummary>) -> str {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListMultipartUploadsResult xmlns=\"${S3_XMLNS}\"><Bucket>${xml_escape(bucket)}</Bucket><Prefix>${xml_escape(prefix)}</Prefix><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"
+    for i in 0u64..uploads.len() {
+        let u = uploads[i]
+        body = "${body}<Upload><Key>${xml_escape(u.key)}</Key><UploadId>${xml_escape(u.upload_id)}</UploadId><Initiated>${xml_escape(u.initiated_iso)}</Initiated><StorageClass>STANDARD</StorageClass></Upload>"
+    }
+    "${body}</ListMultipartUploadsResult>\n"
+}
+
+/// Parses S3 `PutBucketLifecycleConfiguration` XML `<Rule>` entries (`Prefix`, `Status`, `Days`).
+pub fn parse_lifecycle_rules(xml: str) -> Vec<LifecycleRule> {
+    let blocks = extract_tag_values(xml, "Rule")
+    let out: Vec<LifecycleRule> = []
+    for i in 0u64..blocks.len() {
+        let ids = extract_tag_values(blocks[i], "ID")
+        let pfxs = extract_tag_values(blocks[i], "Prefix")
+        let sts = extract_tag_values(blocks[i], "Status")
+        let days_v = extract_tag_values(blocks[i], "Days")
+        let id = if !ids.is_empty() { ids[0].clone() } else { "rule_${i}" }
+        let prefix = if !pfxs.is_empty() { pfxs[0].clone() } else { "" }
+        let enabled = !sts.is_empty() && sts[0].trim() == "Enabled"
+        let exp_days = if !days_v.is_empty() {
+            try { std.num.parse_u64(days_v[0].trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        } else {
+            0u64
+        }
+        out.push(LifecycleRule { id, prefix, enabled, expiration_days: exp_days })
+    }
+    out
+}
+
 pub fn initiate_multipart_xml(bucket: str, key: str, upload_id: str) -> str {
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<InitiateMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Bucket>${xml_escape(bucket)}</Bucket><Key>${xml_escape(key)}</Key><UploadId>${xml_escape(upload_id)}</UploadId></InitiateMultipartUploadResult>\n"
 }
@@ -454,6 +527,12 @@ pub fn eval_conditionals(if_match: str, if_none_match: str, etag: str) -> CondOu
 pub fn format_iso8601_utc(epoch_s: i64) -> str {
     let (y, mo, d, hh, mm, ss, _) = civil_from_epoch(epoch_s)
     "${pad4(y)}-${pad2(mo)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}.000Z"
+}
+
+/// Formats a Unix timestamp (seconds) as AWS SigV4 `X-Amz-Date` (`YYYYMMDDTHHMMSSZ`).
+pub fn format_amz_date(epoch_s: i64) -> str {
+    let (y, mo, d, hh, mm, ss, _) = civil_from_epoch(epoch_s)
+    "${pad4(y)}${pad2(mo)}${pad2(d)}T${pad2(hh)}${pad2(mm)}${pad2(ss)}Z"
 }
 
 /// Formats a Unix timestamp (seconds) as RFC 7231 HTTP-date (`Mon, 28 Dec 2026 22:00:00 GMT`).

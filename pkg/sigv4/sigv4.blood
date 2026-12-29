@@ -456,6 +456,51 @@ pub fn verify_presigned_request(
     }
 }
 
+/// Extracts the `access_key` from a presigned URL's `X-Amz-Credential` query parameter.
+pub fn extract_presigned_access_key(query: str) -> Option<str> {
+    let .Some(cred) = query_get(query, "X-Amz-Credential") else { return .None }
+    let parts = cred.split("/")
+    if parts.len() != 5u64 || parts[0].is_empty() { return .None }
+    .Some(parts[0].clone())
+}
+
+pub struct SignHeaderInput {
+    pub method: str
+    pub host: str
+    pub path: str
+    pub query: str
+    pub access_key: str
+    pub secret: str
+    pub aws_region: str
+    pub amz_date: str
+    pub payload_hash: str
+}
+
+/// Builds an AWS SigV4 `Authorization` header value for client requests (`host;x-amz-content-sha256;x-amz-date`).
+pub fn sign_header_request(s: SignHeaderInput) -> str {
+    let db = std.bytes.of_str(s.amz_date)
+    let date_stamp = if db.len() >= 8u64 { std.text.from_utf8_lossy(db[0u64..8u64]) } else { "19700101" }
+    let hdrs: Vec<HeaderKV> = [
+        HeaderKV { name: "host", value: s.host.clone() },
+        HeaderKV { name: "x-amz-content-sha256", value: s.payload_hash.clone() },
+        HeaderKV { name: "x-amz-date", value: s.amz_date.clone() },
+    ]
+    let sh: Vec<str> = ["host", "x-amz-content-sha256", "x-amz-date"]
+    let sig = compute_signature(CanonicalRequestInput {
+        method: s.method.clone(),
+        path: s.path.clone(),
+        query: s.query.clone(),
+        headers: hdrs,
+        signed_headers: sh,
+        payload_hash: s.payload_hash.clone(),
+        amz_date: s.amz_date.clone(),
+        date_stamp: date_stamp.clone(),
+        aws_region: s.aws_region.clone(),
+        service: "s3",
+    }, s.secret, false)
+    "AWS4-HMAC-SHA256 Credential=${s.access_key}/${date_stamp}/${s.aws_region}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${sig}"
+}
+
 pub struct PresignInput {
     pub method: str
     pub host: str

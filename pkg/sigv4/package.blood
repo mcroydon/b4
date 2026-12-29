@@ -2,7 +2,7 @@
 /// Presigned URLs, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` chunk decoder, and S3 MD5/ETag helpers.
 Package {
     name: "sigv4"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: []

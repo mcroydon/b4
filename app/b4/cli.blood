@@ -1,0 +1,350 @@
+/// Built-in AWS SigV4-signed S3 CLI (`b4 mb`, `b4 rb`, `b4 ls`, `b4 cp`, `b4 rm`, `b4 stat`).
+namespace b4;
+
+priv struct CliTarget {
+    host: str
+    port: u16
+    access_key: str
+    secret_key: str
+    aws_region: str
+}
+
+priv struct S3Reply {
+    status: u16
+    headers: str
+    body: Vec<u8>
+}
+
+priv fn strip_http_scheme(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("http://") {
+        let b = std.bytes.of_str(t)
+        return std.text.from_utf8_lossy(b[7u64..b.len()])
+    }
+    if t.starts_with("https://") {
+        let b = std.bytes.of_str(t)
+        return std.text.from_utf8_lossy(b[8u64..b.len()])
+    }
+    t
+}
+
+priv fn parse_cli_flags(args: Vec<str>) -> (CliTarget, Vec<str>) needs { std.sys.Env } {
+    let ep = std.sys.Env.var("B4_ENDPOINT") ?? "127.0.0.1:9000"
+    let ak = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "b4admin"
+    let sk = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "b4secret"
+    let reg = std.sys.Env.var("AWS_DEFAULT_REGION") ?? "us-east-1"
+    let pos: Vec<str> = []
+    let i = 1u64
+    while i < args.len() {
+        if (args[i] == "--endpoint" || args[i] == "-e") && i + 1u64 < args.len() {
+            ep = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if args[i] == "--access-key" && i + 1u64 < args.len() {
+            ak = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if args[i] == "--secret-key" && i + 1u64 < args.len() {
+            sk = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if args[i] == "--region" && i + 1u64 < args.len() {
+            reg = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            pos.push(args[i].clone())
+            i = i + 1u64
+        }
+    }
+    let clean_ep = strip_http_scheme(ep)
+    let (h, p) = match parse_host_port(clean_ep) {
+        .Some((hh, pp)) => (hh, pp)
+        .None => ("127.0.0.1", 9000u16)
+    }
+    (CliTarget { host: h, port: p, access_key: ak, secret_key: sk, aws_region: reg }, pos)
+}
+
+priv fn parse_b4_uri(uri: str) -> Option<(str, str)> {
+    let raw = if uri.starts_with("b4://") {
+        let b = std.bytes.of_str(uri)
+        std.text.from_utf8_lossy(b[5u64..b.len()])
+    } else if uri.starts_with("s3://") {
+        let b = std.bytes.of_str(uri)
+        std.text.from_utf8_lossy(b[5u64..b.len()])
+    } else {
+        return .None
+    }
+    let (bk, ky) = s3xml.route_s3_target("", "/${raw}", "")
+    if bk.is_empty() { return .None }
+    .Some((bk, ky))
+}
+
+priv fn s3_call(
+    target: CliTarget,
+    method: str,
+    path: str,
+    query: str,
+    body: [u8],
+) -> Option<S3Reply> needs { std.sys.Clock, std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(target.host, target.port)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let host_hdr = "${target.host}:${target.port}"
+    let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    let amz_date = s3xml.format_amz_date(now_s)
+    let payload_hash = sigv4.sha256_hex(body)
+    let auth = sigv4.sign_header_request(sigv4.SignHeaderInput {
+        method: method.clone(),
+        host: host_hdr.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        access_key: target.access_key.clone(),
+        secret: target.secret_key.clone(),
+        aws_region: target.aws_region.clone(),
+        amz_date: amz_date.clone(),
+        payload_hash: payload_hash.clone(),
+    })
+
+    let req_target = if query.is_empty() { path.clone() } else { "${path}?${query}" }
+    let head = "${method} ${req_target} HTTP/1.1\r\nHost: ${host_hdr}\r\nx-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: ${auth}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+
+    let sent_ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head))?
+        if !body.is_empty() {
+            std.sys.Net.send(fd, body)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent_ok { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+    }
+    let view = rx.view_of()
+    let hend_opt: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                break .Some(i + 4u64)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(hend) = hend_opt else { return .None }
+    let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+    let lines = hstr.split("\r\n")
+    let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+    if parts.len() < 2u64 { return .None }
+    let status = (try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }).to_u16()
+    let out_body: Vec<u8> = Vec.with_capacity(view.len() - hend)
+    for bi in hend..view.len() { out_body.push(view[bi]) }
+    .Some(S3Reply { status, headers: hstr, body: out_body })
+}
+
+priv fn run_cli_mb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: b4 mb <bucket|b4://bucket> [--endpoint host:port]")
+        return 2u8
+    }
+    let bucket = match parse_b4_uri(pos[0]) {
+        .Some((b, _)) => b
+        .None => pos[0].clone()
+    }
+    let empty: [u8; 0] = []
+    match s3_call(target, "PUT", "/${bucket}", "", empty) {
+        .Some(r) => {
+            if r.status >= 200u16 && r.status < 300u16 {
+                out_ln("created b4://${bucket}")
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("b4 mb failed (HTTP ${r.status}): ${std.text.from_utf8_lossy(r.body)}")
+                1u8
+            }
+        }
+        .None => { std.sys.Stdio.eprintln("b4 mb: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_rb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: b4 rb <bucket|b4://bucket> [--endpoint host:port]")
+        return 2u8
+    }
+    let bucket = match parse_b4_uri(pos[0]) {
+        .Some((b, _)) => b
+        .None => pos[0].clone()
+    }
+    let empty: [u8; 0] = []
+    match s3_call(target, "DELETE", "/${bucket}", "", empty) {
+        .Some(r) => {
+            if r.status >= 200u16 && r.status < 300u16 {
+                out_ln("removed b4://${bucket}")
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("b4 rb failed (HTTP ${r.status}): ${std.text.from_utf8_lossy(r.body)}")
+                1u8
+            }
+        }
+        .None => { std.sys.Stdio.eprintln("b4 rb: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_ls(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    let empty: [u8; 0] = []
+    if pos.is_empty() {
+        match s3_call(target, "GET", "/", "", empty) {
+            .Some(r) => {
+                if r.status != 200u16 {
+                    std.sys.Stdio.eprintln("b4 ls failed (HTTP ${r.status})")
+                    return 1u8
+                }
+                let xml = std.text.from_utf8_lossy(r.body)
+                let names = s3xml.extract_tag_values(xml, "Name")
+                for i in 0u64..names.len() { out_ln("b4://${names[i]}") }
+                return 0u8
+            }
+            .None => { std.sys.Stdio.eprintln("b4 ls: connection failed"); return 1u8 }
+        }
+    }
+    let (bucket, prefix) = match parse_b4_uri(pos[0]) {
+        .Some((b, k)) => (b, k)
+        .None => s3xml.route_s3_target("", "/${pos[0]}", "")
+    }
+    let query = if prefix.is_empty() {
+        "list-type=2"
+    } else {
+        "list-type=2&prefix=${sigv4.uri_encode(prefix, true)}"
+    }
+    match s3_call(target, "GET", "/${bucket}", query, empty) {
+        .Some(r) => {
+            if r.status != 200u16 {
+                std.sys.Stdio.eprintln("b4 ls failed (HTTP ${r.status})")
+                return 1u8
+            }
+            let xml = std.text.from_utf8_lossy(r.body)
+            let blocks = s3xml.extract_tag_values(xml, "Contents")
+            for i in 0u64..blocks.len() {
+                let ks = s3xml.extract_tag_values(blocks[i], "Key")
+                let sz = s3xml.extract_tag_values(blocks[i], "Size")
+                let lm = s3xml.extract_tag_values(blocks[i], "LastModified")
+                let k = if !ks.is_empty() { ks[0] } else { "" }
+                let s = if !sz.is_empty() { sz[0] } else { "0" }
+                let d = if !lm.is_empty() { lm[0] } else { "" }
+                out_ln("${d}  ${s}  b4://${bucket}/${k}")
+            }
+            0u8
+        }
+        .None => { std.sys.Stdio.eprintln("b4 ls: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_cp(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    if pos.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: b4 cp <local|b4://bucket/key> <b4://bucket/key|local> [--endpoint host:port]")
+        return 2u8
+    }
+    let src = pos[0]
+    let dst = pos[1]
+    match (parse_b4_uri(src), parse_b4_uri(dst)) {
+        (.None, .Some((bucket, key))) => {
+            // Upload local -> b4://bucket/key
+            let data = try { std.sys.Fs.read(src)? } catch {
+                err => { std.sys.Stdio.eprintln("b4 cp: failed to read '${src}': ${err.kind}"); return 1u8 }
+            }
+            match s3_call(target, "PUT", "/${bucket}/${key}", "", data) {
+                .Some(r) => {
+                    if r.status >= 200u16 && r.status < 300u16 {
+                        out_ln("uploaded ${src} -> b4://${bucket}/${key} (${data.len()} bytes)")
+                        0u8
+                    } else {
+                        std.sys.Stdio.eprintln("b4 cp upload failed (HTTP ${r.status}): ${std.text.from_utf8_lossy(r.body)}")
+                        1u8
+                    }
+                }
+                .None => { std.sys.Stdio.eprintln("b4 cp: connection failed"); 1u8 }
+            }
+        }
+        (.Some((bucket, key)), .None) => {
+            // Download b4://bucket/key -> local
+            let empty: [u8; 0] = []
+            match s3_call(target, "GET", "/${bucket}/${key}", "", empty) {
+                .Some(r) => {
+                    if r.status != 200u16 {
+                        std.sys.Stdio.eprintln("b4 cp download failed (HTTP ${r.status})")
+                        return 1u8
+                    }
+                    let ok = try { std.sys.Fs.write_durable(dst, r.body, .Ordered)?; true } catch {
+                        err => { std.sys.Stdio.eprintln("b4 cp: failed to write '${dst}': ${err.kind}"); false }
+                    }
+                    if !ok { return 1u8 }
+                    out_ln("downloaded b4://${bucket}/${key} -> ${dst} (${r.body.len()} bytes)")
+                    0u8
+                }
+                .None => { std.sys.Stdio.eprintln("b4 cp: connection failed"); 1u8 }
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("b4 cp: specify one local path and one b4://bucket/key URI")
+            2u8
+        }
+    }
+}
+
+priv fn run_cli_rm(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: b4 rm <b4://bucket/key> [--endpoint host:port]")
+        return 2u8
+    }
+    let .Some((bucket, key)) = parse_b4_uri(pos[0]) else {
+        std.sys.Stdio.eprintln("b4 rm: expected b4://bucket/key URI")
+        return 2u8
+    }
+    let empty: [u8; 0] = []
+    match s3_call(target, "DELETE", "/${bucket}/${key}", "", empty) {
+        .Some(r) => {
+            if r.status >= 200u16 && r.status < 300u16 {
+                out_ln("deleted b4://${bucket}/${key}")
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("b4 rm failed (HTTP ${r.status})")
+                1u8
+            }
+        }
+        .None => { std.sys.Stdio.eprintln("b4 rm: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_stat(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (target, pos) = parse_cli_flags(args)
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: b4 stat <b4://bucket/key> [--endpoint host:port]")
+        return 2u8
+    }
+    let .Some((bucket, key)) = parse_b4_uri(pos[0]) else {
+        std.sys.Stdio.eprintln("b4 stat: expected b4://bucket/key URI")
+        return 2u8
+    }
+    let empty: [u8; 0] = []
+    match s3_call(target, "HEAD", "/${bucket}/${key}", "", empty) {
+        .Some(r) => {
+            if r.status != 200u16 {
+                std.sys.Stdio.eprintln("b4 stat failed (HTTP ${r.status})")
+                return 1u8
+            }
+            out_ln("Object: b4://${bucket}/${key}")
+            let lines = r.headers.split("\r\n")
+            for i in 1u64..lines.len() {
+                if !lines[i].trim().is_empty() { out_ln("  ${lines[i]}") }
+            }
+            0u8
+        }
+        .None => { std.sys.Stdio.eprintln("b4 stat: connection failed"); 1u8 }
+    }
+}

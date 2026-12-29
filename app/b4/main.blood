@@ -1,10 +1,18 @@
-/// `b4` — Pure-Blood S3 / Backblaze B2 / Cloudflare R2 Object Store CLI & Daemons.
+/// `b4` — Pure-Blood S3 / Backblaze B2 / Cloudflare R2 Object Store CLI, Daemons & Live TUI.
 ///
 /// Subcommands:
-///   b4 server  [--listen 127.0.0.1:9000] [--data ./data] [--access-key ...] [--secret-key ...]
-///              [--nodes host1:p1,host2:p2,...] [--rs 4+2] [--bloodpact h1:p1,...] [--domain s3.local] [--anon]
+///   b4 server  [--config b4.{toml,yml,json}] [--listen 127.0.0.1:9000] [--data ./data]
+///              [--access-key ...] [--secret-key ...] [--tls-cert cert.pem --tls-key key.pem]
+///              [--nodes host1:p1,...] [--rs 4+2] [--bloodpact h1:p1,...] [--domain s3.local] [--anon]
 ///   b4 node    [--listen 127.0.0.1:9101] [--data ./node1] [--name node1]
-///   b4 presign --method GET --host 127.0.0.1:9000 --path /bucket/key --access-key ... --secret-key ... [--expires 3600]
+///   b4 mb      <bucket> [--endpoint host:port]
+///   b4 rb      <bucket> [--endpoint host:port]
+///   b4 ls      [b4://bucket[/prefix]] [--endpoint host:port]
+///   b4 cp      <local|b4://bucket/key> <b4://bucket/key|local> [--endpoint host:port]
+///   b4 rm      <b4://bucket/key> [--endpoint host:port]
+///   b4 stat    <b4://bucket/key> [--endpoint host:port]
+///   b4 presign --host 127.0.0.1:9000 --path /bucket/key --access-key ... --secret-key ... [--expires 3600]
+///   b4 --top   [--target 127.0.0.1:9000]
 ///   b4 --version
 namespace b4;
 
@@ -48,17 +56,35 @@ priv fn parse_rs_spec(spec: str) -> (u32, u32) {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_ln("b4 ${rs.B4_VERSION} — Pure-Blood S3/R2 Object Store with 4+2 Reed-Solomon & bloodpact Consensus")
+    out_ln("b4 ${rs.B4_VERSION} — Pure-Blood S3/B2/R2 Object Store (4+2 Reed-Solomon, TLS 1.3, bloodpact Consensus)")
     out_ln("Usage:")
-    out_ln("  b4 server  [--listen 127.0.0.1:9000] [--data ./data] [--access-key AK] [--secret-key SK]")
+    out_ln("  b4 server  [--config b4.{toml,yml,json}] [--listen 127.0.0.1:9000] [--data ./data]")
+    out_ln("             [--access-key AK] [--secret-key SK] [--tls-cert cert.pem --tls-key key.pem]")
     out_ln("             [--nodes n1:p1,...] [--rs 4+2] [--bloodpact bp1:p1,...] [--domain s3.local] [--anon]")
     out_ln("  b4 node    [--listen 127.0.0.1:9101] [--data ./node1] [--name node1]")
+    out_ln("  b4 mb|rb|ls|cp|rm|stat ... [--endpoint 127.0.0.1:9000] [--access-key AK] [--secret-key SK]")
     out_ln("  b4 presign --host 127.0.0.1:9000 --path /bucket/key --access-key AK --secret-key SK [--expires 3600]")
+    out_ln("  b4 --top   [--target 127.0.0.1:9000]")
     out_ln("  b4 --version")
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let args = std.os.args()
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+} {
+    provide {
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        run_main(std.os.args())
+    }
+}
+
+priv fn run_main(args: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage()
         return 0u8
@@ -69,6 +95,29 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     }
 
     let sub = args[0]
+    if sub == "--top" || sub == "top" {
+        let target = "127.0.0.1:9000"
+        let i = 1u64
+        while i < args.len() {
+            if (args[i] == "--target" || args[i] == "--endpoint") && i + 1u64 < args.len() {
+                target = strip_http_scheme(args[i + 1u64])
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        }
+        let .Some((h, p)) = parse_host_port(target) else {
+            std.sys.Stdio.eprintln("b4 --top: invalid --target '${target}'")
+            return 2u8
+        }
+        return run_top_dashboard(h, p)
+    }
+
+    if sub == "mb" { return run_cli_mb(args) }
+    if sub == "rb" { return run_cli_rb(args) }
+    if sub == "ls" { return run_cli_ls(args) }
+    if sub == "cp" { return run_cli_cp(args) }
+    if sub == "rm" { return run_cli_rm(args) }
+    if sub == "stat" { return run_cli_stat(args) }
+
     if sub == "node" {
         let listen = "127.0.0.1:9101"
         let data_dir = "./b4_node"
@@ -99,7 +148,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         let sk = "b4secret"
         let reg = "us-east-1"
         let expires = 3600u64
-        let amz_date = "20261228T220000Z"
+        let amz_date = s3xml.format_amz_date((std.sys.Clock.now() / 1_000_000_000u64).to_i64())
         let i = 1u64
         while i < args.len() {
             if args[i] == "--method" && i + 1u64 < args.len() { method = args[i + 1u64].clone(); i = i + 2u64 }
@@ -122,48 +171,88 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     }
 
     if sub == "server" {
-        let listen = "127.0.0.1:9000"
-        let data_dir = "./b4_data"
-        let ak = "b4admin"
-        let sk = "b4secret"
-        let reg = "us-east-1"
-        let domain = ""
-        let nodes_csv = ""
-        let bp_csv = ""
-        let rs_spec = "4+2"
-        let anon = false
+        // First scan for `--config <file.{toml,yml,json}>` so CLI flags can override config file values.
+        let cfg_path = ""
+        let ci = 1u64
+        while ci < args.len() {
+            if (args[ci] == "--config" || args[ci] == "-c") && ci + 1u64 < args.len() {
+                cfg_path = args[ci + 1u64].clone()
+                ci = ci + 2u64
+            } else { ci = ci + 1u64 }
+        }
+
+        let base = if !cfg_path.is_empty() {
+            try { config.load_file(cfg_path)? } catch {
+                config.Error { detail } => {
+                    std.sys.Stdio.eprintln("b4 server: ${detail}")
+                    return 2u8
+                }
+            }
+        } else {
+            config.Config.default()
+        }
+
+        let ak = if !base.keys.is_empty() { base.keys[0].access_key.clone() } else { "b4admin" }
+        let sk = if !base.keys.is_empty() { base.keys[0].secret_key.clone() } else { "b4secret" }
+        let keys = base.keys.clone()
+        let bind_host = base.bind_host.clone()
+        let bind_port = base.bind_port
+        let data_dir = base.data_dir.clone()
+        let reg = base.aws_region.clone()
+        let domain = base.base_domain.clone()
+        let storage_nodes = base.storage_nodes.clone()
+        let bloodpact_addrs = base.bloodpact_addrs.clone()
+        let data_shards = base.data_shards
+        let parity_shards = base.parity_shards
+        let anon = base.allow_anonymous
+        let tls_cert = base.tls_cert.clone()
+        let tls_key = base.tls_key.clone()
+
         let i = 1u64
         while i < args.len() {
-            if args[i] == "--listen" && i + 1u64 < args.len() { listen = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--data" && i + 1u64 < args.len() { data_dir = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--access-key" && i + 1u64 < args.len() { ak = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--secret-key" && i + 1u64 < args.len() { sk = args[i + 1u64].clone(); i = i + 2u64 }
+            if (args[i] == "--config" || args[i] == "-c") && i + 1u64 < args.len() { i = i + 2u64 }
+            else if args[i] == "--listen" && i + 1u64 < args.len() {
+                let .Some((h, p)) = parse_host_port(args[i + 1u64]) else {
+                    std.sys.Stdio.eprintln("b4 server: invalid --listen '${args[i + 1u64]}'")
+                    return 2u8
+                }
+                bind_host = h
+                bind_port = p
+                i = i + 2u64
+            } else if args[i] == "--data" && i + 1u64 < args.len() { data_dir = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--access-key" && i + 1u64 < args.len() { ak = args[i + 1u64].clone(); keys = []; i = i + 2u64 }
+            else if args[i] == "--secret-key" && i + 1u64 < args.len() { sk = args[i + 1u64].clone(); keys = []; i = i + 2u64 }
             else if args[i] == "--region" && i + 1u64 < args.len() { reg = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--domain" && i + 1u64 < args.len() { domain = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--nodes" && i + 1u64 < args.len() { nodes_csv = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--bloodpact" && i + 1u64 < args.len() { bp_csv = args[i + 1u64].clone(); i = i + 2u64 }
-            else if args[i] == "--rs" && i + 1u64 < args.len() { rs_spec = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--nodes" && i + 1u64 < args.len() { storage_nodes = split_csv(args[i + 1u64]); i = i + 2u64 }
+            else if args[i] == "--bloodpact" && i + 1u64 < args.len() { bloodpact_addrs = split_csv(args[i + 1u64]); i = i + 2u64 }
+            else if args[i] == "--rs" && i + 1u64 < args.len() {
+                let (k, m) = parse_rs_spec(args[i + 1u64])
+                data_shards = k
+                parity_shards = m
+                i = i + 2u64
+            } else if args[i] == "--tls-cert" && i + 1u64 < args.len() { tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--tls-key" && i + 1u64 < args.len() { tls_key = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--anon" { anon = true; i = i + 1u64 }
             else { i = i + 1u64 }
         }
-        let .Some((h, p)) = parse_host_port(listen) else {
-            std.sys.Stdio.eprintln("b4 server: invalid --listen '${listen}'")
-            return 2u8
-        }
-        let (k, m) = parse_rs_spec(rs_spec)
+
         let cfg = server.Config {
-            bind_host: h,
-            bind_port: p,
+            bind_host,
+            bind_port,
             base_domain: domain,
             access_key: ak,
             secret_key: sk,
+            keys,
             aws_region: reg,
             allow_anonymous: anon,
+            tls_cert,
+            tls_key,
             data_dir,
-            data_shards: k,
-            parity_shards: m,
-            storage_nodes: split_csv(nodes_csv),
-            bloodpact_addrs: split_csv(bp_csv),
+            data_shards,
+            parity_shards,
+            storage_nodes,
+            bloodpact_addrs,
         }
         return try { server.run(cfg)? } catch {
             server.RunError { detail } => {

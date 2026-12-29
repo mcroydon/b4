@@ -216,7 +216,7 @@ def run_single_node_boto3_suite() -> int:
         print("[PASS] s3:presigned_get_and_put_urls -- verified_without_auth_headers=True")
         passed += 1
 
-        # 6. Versioning + Delete Marker + Tagging + CORS + Public Bucket Policy + Restart Durability
+        # 6. Versioning + Delete Marker + ListObjectVersions + Tagging + Lifecycle + Public Policy + Restart Durability
         s3.put_bucket_versioning(Bucket="beta", VersioningConfiguration={"Status": "Enabled"})
         assert s3.get_bucket_versioning(Bucket="beta")["Status"] == "Enabled"
         v1 = s3.put_object(Bucket="beta", Key="doc.txt", Body=b"v1-data")["VersionId"]
@@ -225,6 +225,50 @@ def run_single_node_boto3_suite() -> int:
         assert s3.get_object(Bucket="beta", Key="doc.txt", VersionId=v1)["Body"].read() == b"v1-data"
         s3.delete_object(Bucket="beta", Key="doc.txt")
         assert s3.get_object(Bucket="beta", Key="doc.txt", VersionId=v1)["Body"].read() == b"v1-data"
+
+        # ListObjectVersions -> must return Versions (v1, v2) and DeleteMarkers!
+        vers_resp = s3.list_object_versions(Bucket="beta", Prefix="doc.txt")
+        v_ids = [v["VersionId"] for v in vers_resp.get("Versions", [])]
+        assert v1 in v_ids and v2 in v_ids, f"versions={vers_resp}"
+        assert len(vers_resp.get("DeleteMarkers", [])) >= 1, f"delete_markers={vers_resp}"
+
+        # UploadPartCopy + ListMultipartUploads!
+        up_copy = s3.create_multipart_upload(Bucket="beta", Key="partcopy.bin")
+        up_cid = up_copy["UploadId"]
+        listed_ups = s3.list_multipart_uploads(Bucket="beta")
+        assert any(u["UploadId"] == up_cid for u in listed_ups.get("Uploads", [])), listed_ups
+        cp1 = s3.upload_part_copy(
+            Bucket="beta", Key="partcopy.bin", UploadId=up_cid, PartNumber=1,
+            CopySource={"Bucket": "alpha", "Key": "hello.txt"},
+            CopySourceRange="bytes=0-9",
+        )
+        cp2 = s3.upload_part_copy(
+            Bucket="beta", Key="partcopy.bin", UploadId=up_cid, PartNumber=2,
+            CopySource={"Bucket": "alpha", "Key": "hello.txt"},
+            CopySourceRange="bytes=10-15",
+        )
+        s3.complete_multipart_upload(
+            Bucket="beta", Key="partcopy.bin", UploadId=up_cid,
+            MultipartUpload={"Parts": [
+                {"PartNumber": 1, "ETag": cp1["CopyPartResult"]["ETag"]},
+                {"PartNumber": 2, "ETag": cp2["CopyPartResult"]["ETag"]},
+            ]},
+        )
+        assert s3.get_object(Bucket="beta", Key="partcopy.bin")["Body"].read() == b"0123456789abcdef"
+
+        # Bucket Lifecycle (PUT / GET / DELETE)
+        s3.put_bucket_lifecycle_configuration(
+            Bucket="alpha",
+            LifecycleConfiguration={"Rules": [{
+                "ID": "expire-logs",
+                "Prefix": "logs/",
+                "Status": "Enabled",
+                "Expiration": {"Days": 30},
+            }]},
+        )
+        lc = s3.get_bucket_lifecycle_configuration(Bucket="alpha")
+        assert len(lc["Rules"]) == 1 and lc["Rules"][0]["ID"] == "expire-logs", lc
+        s3.delete_bucket_lifecycle(Bucket="alpha")
 
         s3.put_object_tagging(Bucket="alpha", Key="hello.txt", Tagging={"TagSet": [{"Key": "env", "Value": "prod"}]})
         tags = s3.get_object_tagging(Bucket="alpha", Key="hello.txt")["TagSet"]
@@ -238,13 +282,34 @@ def run_single_node_boto3_suite() -> int:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/alpha/hello.txt", timeout=3.0) as resp:
             assert resp.status == 200 and resp.read() == payload
 
+        # Built-in S3 CLI (b4 mb / cp / ls / stat / rm / rb with real SigV4!)
+        cli_env = os.environ.copy()
+        cli_env["B4_ENDPOINT"] = f"127.0.0.1:{port}"
+        cli_env["AWS_ACCESS_KEY_ID"] = "b4admin"
+        cli_env["AWS_SECRET_ACCESS_KEY"] = "b4secret"
+        cli_src = os.path.join(tmp, "cli_upload.bin")
+        cli_dst = os.path.join(tmp, "cli_download.bin")
+        cli_bytes = b"pure-blood-s3-cli-payload-" + os.urandom(2048)
+        open(cli_src, "wb").write(cli_bytes)
+        subprocess.run([B4_BIN, "mb", "cli-bucket"], env=cli_env, check=True, stdout=subprocess.PIPE)
+        subprocess.run([B4_BIN, "cp", cli_src, "b4://cli-bucket/dir/blob.bin"], env=cli_env, check=True, stdout=subprocess.PIPE)
+        ls_out = subprocess.run([B4_BIN, "ls", "b4://cli-bucket/dir/"], env=cli_env, check=True, stdout=subprocess.PIPE, text=True).stdout
+        assert "b4://cli-bucket/dir/blob.bin" in ls_out, ls_out
+        stat_out = subprocess.run([B4_BIN, "stat", "b4://cli-bucket/dir/blob.bin"], env=cli_env, check=True, stdout=subprocess.PIPE, text=True).stdout
+        assert "ETag:" in stat_out, stat_out
+        subprocess.run([B4_BIN, "cp", "b4://cli-bucket/dir/blob.bin", cli_dst], env=cli_env, check=True, stdout=subprocess.PIPE)
+        assert open(cli_dst, "rb").read() == cli_bytes
+        subprocess.run([B4_BIN, "rm", "b4://cli-bucket/dir/blob.bin"], env=cli_env, check=True, stdout=subprocess.PIPE)
+        subprocess.run([B4_BIN, "rb", "cli-bucket"], env=cli_env, check=True, stdout=subprocess.PIPE)
+
         # Restart b4 server from disk -> verify durability!
         proc.kill()
         proc.wait(timeout=3)
         proc = start_b4()
         assert s3.get_object(Bucket="alpha", Key="hello.txt")["Body"].read() == payload
         assert s3.get_object(Bucket="beta", Key="big.bin")["Body"].read() == p1 + p2 + p3
-        print("[PASS] s3:versioning_tagging_public_policy_and_restart_durability -- v1_preserved=True public_get=200")
+        assert s3.get_object(Bucket="beta", Key="partcopy.bin")["Body"].read() == b"0123456789abcdef"
+        print("[PASS] s3:versions_upload_part_copy_lifecycle_cli_and_restart -- cli_ok=True partcopy=True versions=True")
         passed += 1
     finally:
         if proc is not None and proc.poll() is None:
@@ -317,32 +382,36 @@ def run_distributed_4plus2_rs_and_bloodpact_chaos() -> int:
         expected_sha = hashlib.sha256(blob).hexdigest()
         s3.put_object(Bucket="erasure-test", Key="archive.tar", Body=blob)
 
-        # Verify all 6 storage daemons actually received a shard file on disk!
-        shard_files = []
+        # Verify all 6 storage daemons actually received a shard file on disk, indexed by shard_id!
+        shard_by_idx: dict[int, tuple[int, str]] = {}
         for i in range(6):
             files = glob.glob(os.path.join(node_dirs[i], "shards", "*.shd"))
             assert len(files) == 1, f"expected 1 shard on daemon {i}, found {files}"
-            shard_files.append(files[0])
+            sh_idx = int(os.path.basename(files[0]).rsplit("_s", 1)[1].split(".")[0])
+            shard_by_idx[sh_idx] = (i, files[0])
+        assert len(shard_by_idx) == 6, shard_by_idx
         assert s3.get_object(Bucket="erasure-test", Key="archive.tar")["Body"].read() == blob
 
-        # 5. CHAOS: SIGKILL storage daemon #0 AND corrupt (bit-flip) shard file on storage daemon #2!
-        node_procs[0].kill()
-        node_procs[0].wait(timeout=3)
+        # 5. CHAOS: SIGKILL the daemon holding systematic data shard #0 AND bit-flip data shard #2 on disk!
+        kill_daemon_i, _ = shard_by_idx[0]
+        corrupt_daemon_i, corrupt_shard_path = shard_by_idx[2]
+        node_procs[kill_daemon_i].kill()
+        node_procs[kill_daemon_i].wait(timeout=3)
 
-        orig_shard2 = open(shard_files[2], "rb").read()
+        orig_shard2 = open(corrupt_shard_path, "rb").read()
         corrupted_shard2 = bytearray(orig_shard2)
         corrupted_shard2[0] ^= 0xFF
         corrupted_shard2[len(corrupted_shard2) // 2] ^= 0xAA
-        with open(shard_files[2], "wb") as f:
+        with open(corrupt_shard_path, "wb") as f:
             f.write(corrupted_shard2)
 
-        # 6. Read via boto3 -> MUST detect bit-rot on daemon #2, reconstruct from remaining 4 shards,
-        #    return exact byte-for-byte 256 KiB payload, AND heal daemon #2's file on disk!
+        # 6. Read via boto3 -> MUST detect bit-rot on data shard #2, reconstruct from remaining 4 shards
+        #    (2 data + 2 parity), return exact byte-for-byte 256 KiB payload, AND heal shard #2 on disk!
         recovered = s3.get_object(Bucket="erasure-test", Key="archive.tar")["Body"].read()
         assert hashlib.sha256(recovered).hexdigest() == expected_sha, "RS reconstructed bytes did not match!"
 
-        healed_shard2 = open(shard_files[2], "rb").read()
-        assert healed_shard2 == orig_shard2, "corrupted shard on daemon #2 was NOT healed on disk!"
+        healed_shard2 = open(corrupt_shard_path, "rb").read()
+        assert healed_shard2 == orig_shard2, "corrupted shard on daemon was NOT healed on disk!"
 
         stats = wait_http(gw_port, "/_b4/stats")
         assert stats["rs_repairs_total"] >= 1, f"expected rs_repairs_total >= 1, got {stats}"
@@ -364,15 +433,130 @@ def run_distributed_4plus2_rs_and_bloodpact_chaos() -> int:
     return passed
 
 
+def run_tls_and_multikey_config_probe() -> int:
+    """Proves `.toml` config loading, multi-key IAM (RW + readonly 403), and native TLS 1.3 HTTPS S3!"""
+    tmp = tempfile.mkdtemp(prefix="b4_tls_")
+    proc = None
+    try:
+        ca_key = os.path.join(tmp, "ca_key.pem")
+        ca_pem = os.path.join(tmp, "ca.pem")
+        cert_pem = os.path.join(tmp, "cert.pem")
+        key_pem = os.path.join(tmp, "key.pem")
+        csr_pem = os.path.join(tmp, "leaf.csr")
+        ext_cfg = os.path.join(tmp, "leaf.ext")
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "1",
+                "-subj", "/CN=B4-Test-CA",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash",
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                "openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-keyout", key_pem, "-out", csr_pem, "-subj", "/CN=localhost",
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with open(ext_cfg, "w") as ef:
+            ef.write(
+                "basicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature\n"
+                "extendedKeyUsage=serverAuth\n"
+                "authorityKeyIdentifier=keyid,issuer\n"
+                "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+            )
+        subprocess.run(
+            [
+                "openssl", "x509", "-req", "-in", csr_pem, "-CA", ca_pem, "-CAkey", ca_key,
+                "-CAcreateserial", "-out", cert_pem, "-days", "1", "-extfile", ext_cfg,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        port = free_port()
+        cfg_path = os.path.join(tmp, "b4.toml")
+        with open(cfg_path, "w") as f:
+            f.write(
+                f'[server]\n'
+                f'listen = "127.0.0.1:{port}"\n'
+                f'data_dir = "{os.path.join(tmp, "data")}"\n'
+                f'tls_cert = "{cert_pem}"\n'
+                f'tls_key = "{key_pem}"\n\n'
+                f'[[keys]]\naccess_key = "rw_admin"\nsecret_key = "rw_secret"\nreadonly = false\n\n'
+                f'[[keys]]\naccess_key = "ro_viewer"\nsecret_key = "ro_secret"\nreadonly = true\n'
+            )
+
+        log_f = open(os.path.join(tmp, "tls.log"), "ab")
+        proc = subprocess.Popen([B4_BIN, "server", "--config", cfg_path], stdout=log_f, stderr=subprocess.STDOUT)
+
+        # Wait for TLS listener via HTTPS
+        import ssl
+        ctx = ssl.create_default_context(cafile=ca_pem)
+        deadline = time.time() + 6.0
+        stats = None
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"https://127.0.0.1:{port}/_b4/stats", context=ctx, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        stats = json.loads(resp.read().decode("utf-8"))
+                        break
+            except Exception:
+                time.sleep(0.05)
+        assert stats is not None and stats["tls"] is True, f"TLS server failed to boot: {stats}"
+
+        s3_rw = boto3.client(
+            "s3",
+            endpoint_url=f"https://127.0.0.1:{port}",
+            aws_access_key_id="rw_admin",
+            aws_secret_access_key="rw_secret",
+            region_name="us-east-1",
+            verify=ca_pem,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        s3_ro = boto3.client(
+            "s3",
+            endpoint_url=f"https://127.0.0.1:{port}",
+            aws_access_key_id="ro_viewer",
+            aws_secret_access_key="ro_secret",
+            region_name="us-east-1",
+            verify=ca_pem,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        s3_rw.create_bucket(Bucket="secure")
+        secret_blob = b"tls-1.3-verified-payload-" + os.urandom(4096)
+        s3_rw.put_object(Bucket="secure", Key="vault.bin", Body=secret_blob)
+
+        # Readonly key CAN read over TLS 1.3!
+        assert s3_ro.get_object(Bucket="secure", Key="vault.bin")["Body"].read() == secret_blob
+        # Readonly key MUST be rejected with 403 AccessDenied on PUT!
+        try:
+            s3_ro.put_object(Bucket="secure", Key="hack.bin", Body=b"nope")
+            raise AssertionError("readonly key should be denied PUT")
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "AccessDenied", e.response
+        print("[PASS] s3:tls13_https_toml_config_and_multikey_readonly_iam -- verified_cert=True ro_put=AccessDenied")
+        return 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     if not os.path.exists(B4_BIN):
         print(f"missing {B4_BIN}", file=sys.stderr)
         sys.exit(1)
     p1 = run_single_node_boto3_suite()
-    p2 = run_distributed_4plus2_rs_and_bloodpact_chaos()
-    total = p1 + p2
-    print(f"\nSummary: {total}/7 boto3 S3 conformance & 6-daemon 4+2 RS chaos probes passed!")
-    if total != 7:
+    p2 = run_tls_and_multikey_config_probe()
+    p3 = run_distributed_4plus2_rs_and_bloodpact_chaos()
+    total = p1 + p2 + p3
+    print(f"\nSummary: {total}/8 boto3 S3 conformance, TLS 1.3, CLI & 6-daemon 4+2 RS chaos probes passed!")
+    if total != 8:
         sys.exit(1)
 
 
