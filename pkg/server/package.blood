@@ -4,18 +4,19 @@
 /// Tagging, CORS, Bucket Policies, Lifecycle, and R2 Public Buckets.
 Package {
     name: "server"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
         Dep { name: "sigv4", caps: [] }
         Dep { name: "s3xml", caps: [] }
         Dep { name: "config", caps: [.Fs] }
-        Dep { name: "chunk", caps: [.Clock, .Fs, .Net] }
-        Dep { name: "meta", caps: [.Clock, .Fs, .Net] }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
-    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }

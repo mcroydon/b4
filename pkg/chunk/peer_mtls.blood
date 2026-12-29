@@ -1,0 +1,542 @@
+/// Pure-Blood Peer Mutual TLS 1.3 (`pkg/tls`, zero FFI, `0 unsafe`) for `b4` cluster links.
+///
+/// Combines:
+/// 1. Full TLS 1.3 server authentication via private cluster CA (`tls.TlsServer` + `tls.TlsHandshake.client`)
+/// 2. In-tunnel X.509 mutual peer challenge-response (`MTLS1` / `AUTH1`): server issues a 32-byte
+///    CSPRNG challenge; client presents its CA-signed X.509 leaf DER and cryptographic signature
+///    over `"blood-mtls-v1:<hex-nonce>"`, verified by the server against the cluster CA anchor.
+namespace chunk;
+
+pub struct PeerTlsConfig {
+    pub ca_cert: str
+    pub cert_file: str
+    pub key_file: str
+    pub server_name: str = "localhost"
+}
+
+priv fn zeroize_vec(mut v: Vec<u8>) {
+    for i in 0u64..v.len() { v[i] = 0u8 }
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let hex = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(hex[(b >> 4u64) & 15u64])
+        out.push_byte(hex[b & 15u64])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rand_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32u64 { return .None }
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = raw[i] }
+    .Some(s)
+}
+
+priv fn parse_ipv4_u32(host: str) -> Option<u32> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let acc = 0u32
+    for i in 0u64..4u64 {
+        let v = try { std.num.parse_u64(parts[i])? } catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if v > 255u64 { return .None }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn server_name_for(host: str, override_name: str) -> tls.ServerName {
+    if !override_name.is_empty() {
+        return tls.ServerName.Dns { name: override_name.clone() }
+    }
+    match parse_ipv4_u32(host) {
+        .Some(ip) => tls.ServerName.Ip4 { addr: ip }
+        .None => tls.ServerName.Dns { name: host.clone() }
+    }
+}
+
+priv fn sig_alg_for_pub(k: tls.PublicKey) -> tls.SigAlg {
+    match k {
+        .Ed25519 { .. } => tls.SigAlg.Ed25519
+        .P256 { .. } => tls.SigAlg.Ecdsa { hash: .Sha256 }
+        .P384 { .. } => tls.SigAlg.Ecdsa { hash: .Sha384 }
+        .Rsa { .. } => tls.SigAlg.RsaPss { hash: .Sha256 }
+    }
+}
+
+priv fn span_bytes(src: [u8], sp: std.bytes.Span) -> [u8] {
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if off <= src.len() && len <= src.len() - off {
+        src[off..(off + len)]
+    } else {
+        src[0u64..0u64]
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Verifies a client X.509 leaf DER certificate against a cluster CA PEM bundle
+/// and checks the client's cryptographic signature over `challenge_msg`.
+pub fn verify_peer_proof(
+    ca_pem: [u8],
+    leaf_der: [u8],
+    challenge_msg: [u8],
+    sig: [u8],
+    now_s: i64,
+) -> bool {
+    let ca_chain_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try {
+        .Ok(tls.cfg_chain_pem(ca_pem)?)
+    } catch { e => .Err(e) }
+    let .Ok(ca_chain) = ca_chain_res else { return false }
+    if ca_chain.is_empty() { return false }
+
+    let leaf_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse(leaf_der)?) } catch { e => .Err(e) }
+    let .Ok(leaf) = leaf_res else { return false }
+    if now_s < leaf.not_before || now_s > leaf.not_after { return false }
+
+    let ca_trusted = for ci in 0u64..ca_chain.len() {
+        let ca_der = ca_chain[ci].view_of()
+        let ca_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse_anchor(ca_der)?) } catch { e => .Err(e) }
+        let .Ok(ca) = ca_res else { continue }
+        if !ca.ca { continue }
+        if !bytes_slice_eq(span_bytes(leaf_der, leaf.issuer), span_bytes(ca_der, ca.subject)) { continue }
+        let ok_chain = try {
+            tls.verify_signature(leaf.sig_alg, ca.key, ca_der, span_bytes(leaf_der, leaf.tbs), span_bytes(leaf_der, leaf.signature))?
+            true
+        } catch { tls.BadSignature { .. } => false }
+        if ok_chain {
+            break true
+        }
+    } else {
+        false
+    }
+    if !ca_trusted { return false }
+
+    let proof_alg = sig_alg_for_pub(leaf.key)
+    try {
+        tls.verify_signature(proof_alg, leaf.key, leaf_der, challenge_msg, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
+}
+
+priv fn tls_seal_and_send(fd: std.os.Fd, mut sess: tls.Session, plain: [u8]) -> bool needs { std.sys.Net } {
+    let cur = 0u64
+    let wire = std.bytes.Bytes.new()
+    while cur < plain.len() {
+        let rem = plain.len() - cur
+        let n = if rem > 16_384u64 { 16_384u64 } else { rem }
+        wire.clear()
+        wire.reserve(tls.sealed_len(n))
+        match sess.seal(plain[cur..(cur + n)], mut wire) {
+            .Ok(_) => {}
+            .Err(_) => return false
+        }
+        let sent = try { std.sys.Net.send(fd, wire.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !sent { return false }
+        cur = cur + n
+    }
+    true
+}
+
+priv fn tls_recv_plain_once(fd: std.os.Fd, mut sess: tls.Session, mut wire_rx: std.bytes.Bytes, mut plain_dst: std.bytes.Bytes) -> (bool, bool) needs { std.sys.Net } {
+    let wire_tx = std.bytes.Bytes.new()
+    while true {
+        let open_res: Result<tls.Opened, tls.Error> = try {
+            .Ok(sess.open(mut wire_rx, mut plain_dst, mut wire_tx)?)
+        } catch { e => .Err(e) }
+        if !wire_tx.is_empty() {
+            let _ = try { std.sys.Net.send(fd, wire_tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            wire_tx.clear()
+        }
+        match open_res {
+            .Ok(.Data) => return (true, false)
+            .Ok(.Handled) => {}
+            .Ok(.PeerClosed) => return (true, true)
+            .Ok(.NeedMore) => {
+                let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => return (false, false) }
+                if n == 0u64 { return (true, true) }
+            }
+            .Err(_) => return (false, false)
+        }
+    }
+    (false, false)
+}
+
+priv fn find_lf(buf: [u8]) -> Option<u64> {
+    for i in 0u64..buf.len() {
+        if buf[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+/// Performs an authenticated Peer mTLS 1.3 HTTP/1.1 shard exchange from `b4 server` to `b4 node`.
+pub fn peer_mtls_exchange(
+    addr_str: str,
+    pt: PeerTlsConfig,
+    method: str,
+    path: str,
+    body: [u8],
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let .Some((host, port)) = parse_host_port(addr_str) else { return .None }
+    let saddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => return .None }
+
+    let ca_pem = try { std.sys.Fs.read(pt.ca_cert)? } catch { std.sys.IoError { .. } => return .None }
+    let cert_pem = try { std.sys.Fs.read(pt.cert_file)? } catch { std.sys.IoError { .. } => return .None }
+    let key_pem = try { std.sys.Fs.read(pt.key_file)? } catch { std.sys.IoError { .. } => return .None }
+
+    let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(ca_pem)?) } catch { e => .Err(e) }
+    let .Ok(roots) = move roots_res else { zeroize_vec(mut key_pem); return .None }
+
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+        .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, [])?)
+    } catch { e => .Err(e) }
+    zeroize_vec(mut key_pem)
+    let .Ok(ident) = move id_res else { return .None }
+    defer { ident.wipe() }
+    if ident.chain.is_empty() { return .None }
+
+    let .Some(seed) = rand_seed32() else { return .None }
+    let fd = try {
+        std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?
+    } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    // 1. Full TLS 1.3 Client Handshake verifying server X.509 cert against cluster CA.
+    let now_ts = std.sys.Clock.wall()
+    let ccfg = tls.ClientConfig {
+        server_name: server_name_for(host, pt.server_name),
+        roots: move roots,
+        alpn: ["b4-mtls/1"],
+    }
+    let wire_rx = std.bytes.Bytes.new()
+    let wire_tx = std.bytes.Bytes.new()
+    let sess_opt: Option<tls.Session> = loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move ccfg, seed, now_ts)) {
+        let step_res: Result<tls.Progress, tls.Error> = try { .Ok(hs.step(mut wire_rx, mut wire_tx)?) } catch { e => .Err(e) }
+        if !wire_tx.is_empty() {
+            let sent = try { std.sys.Net.send(fd, wire_tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            wire_tx.clear()
+            if !sent {
+                match move step_res {
+                    .Ok(.NeedMore { hs: w }) => { let _ = w.abort() }
+                    .Ok(.Established { session, .. }) => session.abort()
+                    .Err(_) => {}
+                }
+                break .None
+            }
+        }
+        match move step_res {
+            .Ok(.Established { session, .. }) => break .Some(move session)
+            .Ok(.NeedMore { hs: w }) => {
+                let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 {
+                    let _ = w.abort()
+                    break .None
+                }
+                continue(move w)
+            }
+            .Err(_) => break .None
+        }
+    }
+    let .Some(sess) = move sess_opt else { return .None }
+    defer { sess.abort() }
+
+    // 2. Receive server's in-tunnel challenge `MTLS1 <64-hex-nonce>\n`.
+    let plain_rx = std.bytes.Bytes.new()
+    let chal_line = ""
+    while true {
+        if find_lf(plain_rx.view_of()) is .Some(lf) {
+            chal_line = std.text.from_utf8_lossy(plain_rx.view_of()[0u64..lf])
+            plain_rx.consume(lf + 1u64)
+            break
+        }
+        let (ok_r, eof) = tls_recv_plain_once(fd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof { return .None }
+    }
+    if !chal_line.starts_with("MTLS1 ") { return .None }
+    let cb = std.bytes.of_str(chal_line)
+    let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
+    let msg = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+    let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(ident.key.sign(msg)?) } catch { e => .Err(e) }
+    let .Ok(sig) = sig_res else { return .None }
+    let leaf_der = ident.chain[0].view_of()
+
+    // 3. Send client's CA-signed leaf DER + signature over challenge.
+    let auth_hdr = "AUTH1 ${leaf_der.len()} ${sig.len()}\n"
+    if !tls_seal_and_send(fd, mut sess, std.bytes.of_str(auth_hdr)) { return .None }
+    if !tls_seal_and_send(fd, mut sess, leaf_der) { return .None }
+    if !tls_seal_and_send(fd, mut sess, sig) { return .None }
+
+    // 4. Send HTTP/1.1 shard request & read encrypted response inside TLS 1.3.
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${addr_str}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    if !tls_seal_and_send(fd, mut sess, std.bytes.of_str(head)) { return .None }
+    if !body.is_empty() && !tls_seal_and_send(fd, mut sess, body) { return .None }
+
+    while true {
+        let (ok_r, eof) = tls_recv_plain_once(fd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r { return .None }
+        if eof { break }
+        if plain_rx.len() > MAX_SHARD_BYTES + 4096u64 { return .None }
+    }
+    let view = plain_rx.view_of()
+    let .Some(hend) = find_crlf2(view) else { return .None }
+    let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+    let lines = hstr.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .None }
+    let code = (try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }).to_u16()
+    let resp_body: Vec<u8> = Vec.with_capacity(view.len() - hend)
+    for i in hend..view.len() { resp_body.push(view[i]) }
+    .Some((code, resp_body))
+}
+
+priv fn load_peer_tls_server(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { Error } {
+    let cert_pem = try { std.sys.Fs.read(cert_path)? } catch { std.sys.IoError { .. } => fail Error.InvalidConfig }
+    let key_pem = try { std.sys.Fs.read(key_path)? } catch { std.sys.IoError { .. } => fail Error.InvalidConfig }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+        .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, ["localhost"])?)
+    } catch { e => .Err(e) }
+    zeroize_vec(mut key_pem)
+    let ident = match move id_res {
+        .Ok(i) => move i
+        .Err(_) => fail Error.InvalidConfig
+    }
+    let idents = Vec.new_linear<tls.ServerIdentity>()
+    idents.push_linear(move ident)
+    let cfg = tls.ServerConfig {
+        identities: move idents,
+        fallback: .Some(0u64),
+        alpn: ["b4-mtls/1"],
+        suites: [],
+    }
+    try { tls.TlsServer.from_config(move cfg)? } catch { _ => fail Error.InvalidConfig }
+}
+
+/// Runs a `b4 node` storage daemon protected by Peer Mutual TLS 1.3 (`pkg/tls`).
+/// Every connection must pass TLS 1.3 handshake + CA-verified client X.509 certificate proof.
+pub fn run_storage_daemon_mtls(
+    bind_host: str,
+    bind_port: u16,
+    data_dir: str,
+    node_name: str,
+    pt: PeerTlsConfig,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
+    ensure_dir(data_dir)?
+    let shards_dir = "${data_dir}/shards"
+    ensure_dir(shards_dir)?
+
+    let ca_pem = try { std.sys.Fs.read(pt.ca_cert)? } catch { std.sys.IoError { .. } => fail Error.InvalidConfig }
+    let tls_srv = load_peer_tls_server(pt.cert_file, pt.key_file)?
+    defer { tls.TlsServer.close(move tls_srv) }
+
+    let addr = try { std.sys.SocketAddr.parse_ip(bind_host, bind_port)? } catch { std.Malformed { .. } => fail Error.InvalidConfig }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None })?
+    } catch { std.sys.IoError { .. } => fail Error.IoFailed }
+    defer { std.sys.Net.close_quiet(move listener) }
+
+    let shards_stored = 0u64
+    while true {
+        let cfd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+        handle_mtls_node_conn(move cfd, tls_srv, ca_pem, shards_dir, node_name, mut shards_stored)
+    }
+    0u8
+}
+
+priv fn handle_mtls_node_conn(
+    move cfd: std.os.Fd,
+    tls_srv: tls.TlsServer,
+    ca_pem: [u8],
+    shards_dir: str,
+    node_name: str,
+    mut shards_stored: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    defer { std.sys.Net.close_quiet(move cfd) }
+    let .Some(seed) = rand_seed32() else { return }
+
+    // 1. Complete TLS 1.3 Server Handshake.
+    let wire_rx = std.bytes.Bytes.new()
+    let wire_tx = std.bytes.Bytes.new()
+    let sess_opt: Option<tls.Session> = loop (hs: tls.ServerHandshake = tls_srv.handshake(seed)) {
+        let step_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut wire_rx, mut wire_tx)?) } catch { e => .Err(e) }
+        if !wire_tx.is_empty() {
+            let sent = try { std.sys.Net.send(cfd, wire_tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            wire_tx.clear()
+            if !sent {
+                match move step_res {
+                    .Ok(.NeedMore { hs: w }) => { let _ = w.abort() }
+                    .Ok(.Established { session, .. }) => session.abort()
+                    .Err(_) => {}
+                }
+                break .None
+            }
+        }
+        match move step_res {
+            .Ok(.Established { session, .. }) => break .Some(move session)
+            .Ok(.NeedMore { hs: w }) => {
+                let n = try { std.sys.Net.recv(cfd, mut wire_rx)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 || wire_rx.len() > 65_536u64 {
+                    let _ = w.abort()
+                    break .None
+                }
+                continue(move w)
+            }
+            .Err(_) => break .None
+        }
+    }
+    let .Some(sess) = move sess_opt else { return }
+    defer { sess.abort() }
+
+    // 2. Issue 32-byte CSPRNG mutual authentication challenge inside TLS 1.3.
+    let .Some(nonce) = rand_seed32() else { return }
+    let nonce_hex = bytes_to_hex(nonce[0u64..32u64])
+    if !tls_seal_and_send(cfd, mut sess, std.bytes.of_str("MTLS1 ${nonce_hex}\n")) { return }
+
+    // 3. Read client's `AUTH1 <cert_len> <sig_len>\n<leaf_der><sig>` and verify against cluster CA!
+    let plain_rx = std.bytes.Bytes.new()
+    let auth_line = ""
+    while true {
+        if find_lf(plain_rx.view_of()) is .Some(lf) {
+            auth_line = std.text.from_utf8_lossy(plain_rx.view_of()[0u64..lf])
+            plain_rx.consume(lf + 1u64)
+            break
+        }
+        let (ok_r, eof) = tls_recv_plain_once(cfd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof || plain_rx.len() > 32_768u64 { return }
+    }
+    let aparts = auth_line.trim().split(" ")
+    if aparts.len() != 3u64 || aparts[0] != "AUTH1" { return }
+    let clen = try { std.num.parse_u64(aparts[1])? } catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+    let slen = try { std.num.parse_u64(aparts[2])? } catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+    if clen == 0u64 || clen > 16_384u64 || slen == 0u64 || slen > 1024u64 { return }
+
+    while plain_rx.len() < clen + slen {
+        let (ok_r, eof) = tls_recv_plain_once(cfd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof { return }
+    }
+    let pv = plain_rx.view_of()
+    let leaf_der: Vec<u8> = Vec.with_capacity(clen)
+    for i in 0u64..clen { leaf_der.push(pv[i]) }
+    let sig: Vec<u8> = Vec.with_capacity(slen)
+    for i in clen..(clen + slen) { sig.push(pv[i]) }
+    plain_rx.consume(clen + slen)
+
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let chal_msg = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+    if !verify_peer_proof(ca_pem, leaf_der, chal_msg, sig, now_s) {
+        return
+    }
+
+    // 4. Peer is mutually authenticated — read and serve one HTTP/1.1 shard request!
+    let hend = 0u64
+    while true {
+        if find_crlf2(plain_rx.view_of()) is .Some(h) { hend = h; break }
+        let (ok_r, eof) = tls_recv_plain_once(cfd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof || plain_rx.len() > 65_536u64 { return }
+    }
+    let hstr = std.text.from_utf8_lossy(plain_rx.view_of()[0u64..hend])
+    let lines = hstr.split("\r\n")
+    if lines.is_empty() { return }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2u64 { return }
+    let method = req_parts[0]
+    let path = req_parts[1]
+    let cl_body = 0u64
+    for li in 1u64..lines.len() {
+        let low = ascii_lower_str(lines[li])
+        if low.starts_with("content-length:") {
+            let lb = std.bytes.of_str(lines[li])
+            let vs = std.text.from_utf8_lossy(lb[15u64..lb.len()]).trim()
+            cl_body = try { std.num.parse_u64(vs)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+    if cl_body > MAX_SHARD_BYTES { return }
+    while plain_rx.len() < hend + cl_body {
+        let (ok_r, eof) = tls_recv_plain_once(cfd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof { return }
+    }
+
+    let (st_line, ct, resp_body) = serve_shard_op(
+        ShardOpReq { shards_dir: shards_dir.clone(), node_name: node_name.clone(), method: method.clone(), path: path.clone() },
+        plain_rx.view_of()[hend..(hend + cl_body)],
+        mut shards_stored,
+    )
+    let resp_head = "HTTP/1.1 ${st_line}\r\nContent-Type: ${ct}\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\nServer: b4-node/${rs.B4_VERSION}\r\n\r\n"
+    let _ = tls_seal_and_send(cfd, mut sess, std.bytes.of_str(resp_head))
+    if !resp_body.is_empty() {
+        let _ = tls_seal_and_send(cfd, mut sess, resp_body)
+    }
+}
+
+priv struct ShardOpReq {
+    shards_dir: str
+    node_name: str
+    method: str
+    path: str
+}
+
+priv fn serve_shard_op(
+    req: ShardOpReq,
+    body: [u8],
+    mut shards_stored: u64,
+) -> (str, str, Vec<u8>) needs { std.sys.Fs } {
+    if req.method == "GET" && req.path == "/v1/health" {
+        let j = "{\"ok\":true,\"node\":\"${req.node_name}\",\"mtls\":true,\"shards_stored\":${shards_stored}}\n"
+        return ("200 OK", "application/json", std.bytes.of_str(j))
+    }
+    if req.path.starts_with("/v1/shard/") {
+        let pb = std.bytes.of_str(req.path)
+        let sid = std.text.from_utf8_lossy(pb[10u64..pb.len()])
+        if !is_safe_id(sid) {
+            return ("400 Bad Request", "text/plain", std.bytes.of_str("invalid shard id\n"))
+        }
+        let spath = "${req.shards_dir}/${sid}.shd"
+        if req.method == "PUT" {
+            let ok = try { std.sys.Fs.write_atomic(spath, body)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                shards_stored = shards_stored + 1u64
+                return ("200 OK", "text/plain", std.bytes.of_str("ok\n"))
+            }
+            return ("500 Internal Server Error", "text/plain", std.bytes.of_str("write failed\n"))
+        }
+        if req.method == "GET" {
+            let rd_res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(spath)?) } catch { e => .Err(e) }
+            return match rd_res {
+                .Ok(bytes) => ("200 OK", "application/octet-stream", bytes)
+                .Err(_) => ("404 Not Found", "text/plain", std.bytes.of_str("not found\n"))
+            }
+        }
+        if req.method == "DELETE" {
+            let _ = try { std.sys.Fs.remove(spath)?; true } catch { std.sys.IoError { .. } => false }
+            return ("204 No Content", "text/plain", [])
+        }
+    }
+    ("404 Not Found", "text/plain", std.bytes.of_str("not found\n"))
+}

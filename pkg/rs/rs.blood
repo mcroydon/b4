@@ -11,7 +11,7 @@
 ///   intact shards.
 namespace rs;
 
-pub const B4_VERSION: str = "0.2.0"
+pub const B4_VERSION: str = "0.3.0"
 priv const GF_POLY: u16 = 0x11du16
 
 @derive(Copy, Eq)
@@ -303,12 +303,14 @@ priv fn gf_mul_add_slice(exp: [u8; 512], log: [u8; 256], coeff: u8, src: [u8], m
         }
         return
     }
+    // Precompute a 256-byte L1-resident multiplication row for `coeff` so the inner loop is branchless.
     let lc = log[coeff.to_u64()].to_u64()
+    let row: [u8; 256] = [0u8; 256]
+    for x in 1u64..256u64 {
+        row[x] = exp[lc + log[x].to_u64()]
+    }
     for i in 0u64..n {
-        let s = src[i]
-        if s != 0u8 {
-            dst[i] = dst[i] ^ exp[lc + log[s.to_u64()].to_u64()]
-        }
+        dst[i] = dst[i] ^ row[src[i].to_u64()]
     }
 }
 

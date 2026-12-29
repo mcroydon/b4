@@ -13,6 +13,10 @@
 namespace server;
 
 priv const MAX_REQ_BODY: u64 = 67_108_864u64 // 64 MiB
+priv const MAX_HEAD_BYTES: u64 = 65_536u64   // 64 KiB anti-header-flood ceiling
+priv const MAX_S3_KEY_LEN: u64 = 1024u64     // S3 specification ceiling
+priv const HEADER_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s Slowloris header timeout
+priv const IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64   // 60s idle keep-alive timeout
 priv const MAX_CONNS: u64 = 128u64
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_CONN_BASE: u64 = 100u64
@@ -33,6 +37,7 @@ pub struct Config {
     pub parity_shards: u32
     pub storage_nodes: Vec<str>
     pub bloodpact_addrs: Vec<str>
+    pub peer_tls: Option<chunk.PeerTlsConfig> = .None
 }
 
 pub struct RunError {
@@ -46,6 +51,7 @@ priv struct HttpConn {
     wire_rx: std.bytes.Bytes
     wire_tx: std.bytes.Bytes
     sent_continue: bool
+    last_active_ns: u64
 }
 
 priv fn HttpConn.empty() -> HttpConn {
@@ -56,6 +62,7 @@ priv fn HttpConn.empty() -> HttpConn {
         wire_rx: std.bytes.Bytes.new(),
         wire_tx: std.bytes.Bytes.new(),
         sent_continue: false,
+        last_active_ns: 0u64,
     }
 }
 
@@ -169,12 +176,33 @@ priv fn send_response(
     }
 }
 
+priv fn sanitize_header_val(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 0u8 && c != 10u8 && c != 13u8 {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_valid_s3_key(k: str) -> bool {
+    let b = std.bytes.of_str(k)
+    if b.len() > MAX_S3_KEY_LEN { return false }
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 { return false }
+    }
+    true
+}
+
 priv fn s3_err(status: str, info: s3xml.ErrorInfo, is_head: bool) -> HttpResponse {
     let xml = s3xml.error_xml(info)
     HttpResponse {
         status: status.clone(),
         content_type: "application/xml",
-        extra_headers: "",
+        extra_headers: "X-Content-Type-Options: nosniff\r\n",
         body: std.bytes.of_str(xml),
         is_head,
         head_content_length: .None,
@@ -384,20 +412,24 @@ priv fn handle_s3_request(
     raw_body: [u8],
     req_id: str,
     now_s: i64,
-) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let is_head = method == "HEAD"
 
     // Built-in B4 health & telemetry endpoints.
     if raw_path == "/_b4/health" || raw_path == "/_b4/stats" {
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
-        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "", body: std.bytes.of_str(j), is_head, head_content_length: .None }
+        let mtls_flag = if config.peer_tls is .Some(_) { "true" } else { "false" }
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head, head_content_length: .None }
     }
 
     let host_hdr = find_hdr(headers, "host")
     let (bucket, encoded_key) = s3xml.route_s3_target(host_hdr, raw_path, config.base_domain)
     let key = sigv4.uri_decode(encoded_key, false)
+    if !key.is_empty() && !is_valid_s3_key(key) {
+        return s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidArgument", message: "Object key exceeds maximum length or contains invalid control bytes.", resource: raw_path.clone(), request_id: req_id.clone() }, is_head)
+    }
 
     // Check R2 public-read bucket allowance for anonymous GET/HEAD.
     let is_public_get = false
@@ -802,28 +834,51 @@ priv fn handle_s3_request(
 
 priv fn build_object_headers(rec: meta.ObjectRecord) -> str {
     let lm = s3xml.format_http_date(rec.created_epoch_s)
-    let h = "ETag: \"${rec.etag}\"\r\nLast-Modified: ${lm}\r\nAccept-Ranges: bytes\r\n"
+    let h = "ETag: \"${sanitize_header_val(rec.etag)}\"\r\nLast-Modified: ${lm}\r\nAccept-Ranges: bytes\r\n"
     if !rec.cache_control.is_empty() {
-        h = "${h}Cache-Control: ${rec.cache_control}\r\n"
+        h = "${h}Cache-Control: ${sanitize_header_val(rec.cache_control)}\r\n"
     }
     if !rec.version_id.is_empty() {
-        h = "${h}x-amz-version-id: ${rec.version_id}\r\n"
+        h = "${h}x-amz-version-id: ${sanitize_header_val(rec.version_id)}\r\n"
     }
     for i in 0u64..rec.user_meta.len() {
-        h = "${h}x-amz-meta-${rec.user_meta[i].key}: ${rec.user_meta[i].value}\r\n"
+        h = "${h}x-amz-meta-${sanitize_header_val(rec.user_meta[i].key)}: ${sanitize_header_val(rec.user_meta[i].value)}\r\n"
     }
     h
 }
 
+/// Strictly parses `Content-Length` across all headers, rejecting non-numeric or conflicting duplicates (RFC 9112 §6.3).
+/// Returns: `.Some(.Some(len))` valid CL, `.Some(.None)` absent, `.None` malformed/conflicting!
+priv fn parse_content_length_strict(headers: Vec<sigv4.HeaderKV>) -> Option<Option<u64>> {
+    let seen: Option<u64> = .None
+    for i in 0u64..headers.len() {
+        if ascii_lower(headers[i].name) == "content-length" {
+            let v = headers[i].value.trim()
+            if v.is_empty() { return .None }
+            let parsed = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            match seen {
+                .Some(prev) => { if prev != parsed { return .None } }
+                .None => { seen = .Some(parsed) }
+            }
+        }
+    }
+    .Some(seen)
+}
+
 /// Runs the S3/R2 HTTP/1.1 (or native TLS 1.3 HTTPS) server (`b4 server`).
-pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { RunError } {
+pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { RunError } {
     let chunk_cfg = chunk.Config {
         data_dir: config.data_dir.clone(),
         data_shards: config.data_shards,
         parity_shards: config.parity_shards,
         storage_nodes: config.storage_nodes.clone(),
+        peer_tls: config.peer_tls.clone(),
     }
     let store = engine.B4Store.open(chunk_cfg, config.bloodpact_addrs)
+    let otel_rt = otel_from_env()
 
     let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()
     let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
@@ -885,14 +940,18 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
         let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
         let loop_now_ns = std.sys.Clock.now()
 
-        // Drop timed-out TLS handshakes.
-        if tls_enabled {
-            for ci in 0u64..MAX_CONNS {
-                if conns[ci].alive && slot_tls_handshake_expired(slot_tls[ci], loop_now_ns) {
+        // Sweep timed-out TLS handshakes, Slowloris partial headers, idle keep-alive sockets & flush OTEL batches.
+        for ci in 0u64..MAX_CONNS {
+            if conns[ci].alive {
+                let tls_exp = tls_enabled && slot_tls_handshake_expired(slot_tls[ci], loop_now_ns)
+                let limit_ns = if conns[ci].rx.len() > 0u64 { HEADER_TIMEOUT_NS } else { IDLE_TIMEOUT_NS }
+                let idle_exp = loop_now_ns >= conns[ci].last_active_ns + limit_ns
+                if tls_exp || idle_exp {
                     close_conn(mut conns, mut slot_tls, mut poll, ci)
                 }
             }
         }
+        otel_flush(mut otel_rt, loop_now_ns / 1_000_000u64, false)
 
         for ei in 0u64..events.len() {
             let tok = events[ei].token.raw
@@ -922,6 +981,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                             conns[si].wire_rx.clear()
                             conns[si].wire_tx.clear()
                             conns[si].sent_continue = false
+                            conns[si].last_active_ns = loop_now_ns
                             let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
                             break true
                         }
@@ -985,9 +1045,36 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                     // Process as many complete pipelined/keep-alive requests as available in rx.
                     while conns[si].alive {
                         let view = conns[si].rx.view_of()
-                        let .Some(hend) = find_crlf2(view) else { break }
+                        let hend_opt = find_crlf2(view)
+                        let .Some(hend) = hend_opt else {
+                            if view.len() > MAX_HEAD_BYTES {
+                                let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("431 Request Header Fields Too Large", s3xml.ErrorInfo { code: "RequestHeaderSectionTooLarge", message: "Your request headers exceed the maximum allowed size.", resource: "/", request_id: "b4" }, false), "b4", false)
+                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                            }
+                            break
+                        }
+                        if hend > MAX_HEAD_BYTES {
+                            let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("431 Request Header Fields Too Large", s3xml.ErrorInfo { code: "RequestHeaderSectionTooLarge", message: "Your request headers exceed the maximum allowed size.", resource: "/", request_id: "b4" }, false), "b4", false)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
                         let hstr = std.text.from_utf8_lossy(view[0u64..hend])
                         let headers = parse_headers(hstr)
+
+                        // RFC 9112 §6.3 anti-smuggling: reject Transfer-Encoding + Content-Length conflict!
+                        let te_hdr = ascii_lower(find_hdr(headers, "transfer-encoding"))
+                        let has_te = !te_hdr.is_empty()
+                        let cl_strict = parse_content_length_strict(headers)
+                        let .Some(cl_opt) = cl_strict else {
+                            let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidRequest", message: "Malformed or conflicting Content-Length header.", resource: "/", request_id: "b4" }, false), "b4", false)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
+                        if has_te && (cl_opt is .Some(_)) {
+                            let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidRequest", message: "Conflicting Transfer-Encoding and Content-Length headers.", resource: "/", request_id: "b4" }, false), "b4", false)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
 
                         // Support `Expect: 100-continue` immediately so boto3/aws-cli don't stall!
                         if !conns[si].sent_continue && ascii_lower(find_hdr(headers, "expect")) == "100-continue" {
@@ -996,19 +1083,14 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
                             conns[si].sent_continue = true
                         }
 
-                        let te_chunked = ascii_lower(find_hdr(headers, "transfer-encoding")).contains("chunked")
+                        let te_chunked = te_hdr.contains("chunked")
                         let (req_body, consumed_end): (Vec<u8>, u64) = if te_chunked {
                             let .Some((decoded_ch, end_off)) = try_decode_http_chunked(view, hend, MAX_REQ_BODY) else {
                                 break
                             }
                             (decoded_ch, end_off)
                         } else {
-                            let clen_s = find_hdr(headers, "content-length")
-                            let clen = if clen_s.is_empty() {
-                                0u64
-                            } else {
-                                try { std.num.parse_u64(clen_s.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-                            }
+                            let clen = match cl_opt { .Some(v) => v, .None => 0u64 }
                             if clen > MAX_REQ_BODY {
                                 let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("413 Payload Too Large", s3xml.ErrorInfo { code: "EntityTooLarge", message: "Proposed upload exceeds maximum allowed object size.", resource: "/", request_id: "b4" }, false), "b4", false)
                                 close_conn(mut conns, mut slot_tls, mut poll, si)
@@ -1037,12 +1119,25 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net,
 
                         conns[si].rx.consume(consumed_end)
                         conns[si].sent_continue = false
+                        conns[si].last_active_ns = loop_now_ns
+
+                        let (otel_sp, child_tp) = otel_start_s3(mut otel_rt, S3TraceInput {
+                            method: method.clone(),
+                            path: path.clone(),
+                            traceparent: find_hdr(headers, "traceparent"),
+                            tracestate: find_hdr(headers, "tracestate"),
+                        })
 
                         let rid = "b4-${req_seq}"
                         req_seq = req_seq + 1u64
                         let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
                         let resp = handle_s3_request(mut store, config, method, path, query, headers, req_body, rid, now_s)
+                        if !child_tp.is_empty() {
+                            resp.extra_headers = "${resp.extra_headers}traceparent: ${child_tp}\r\n"
+                        }
+                        let resp_status = resp.status.clone()
                         let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, rid, keep_alive)
+                        otel_finish_s3(mut otel_rt, move otel_sp, resp_status, loop_now_ns / 1_000_000u64)
                         if !sent_ok || !keep_alive {
                             close_conn(mut conns, mut slot_tls, mut poll, si)
                             break

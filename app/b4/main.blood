@@ -122,16 +122,34 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let listen = "127.0.0.1:9101"
         let data_dir = "./b4_node"
         let name = "node0"
+        let peer_ca = ""
+        let peer_cert = ""
+        let peer_key = ""
         let i = 1u64
         while i < args.len() {
             if args[i] == "--listen" && i + 1u64 < args.len() { listen = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--data" && i + 1u64 < args.len() { data_dir = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-ca" && i + 1u64 < args.len() { peer_ca = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-cert" && i + 1u64 < args.len() { peer_cert = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-key" && i + 1u64 < args.len() { peer_key = args[i + 1u64].clone(); i = i + 2u64 }
             else { i = i + 1u64 }
         }
         let .Some((h, p)) = parse_host_port(listen) else {
             std.sys.Stdio.eprintln("b4 node: invalid --listen '${listen}'")
             return 2u8
+        }
+        if !peer_ca.is_empty() || !peer_cert.is_empty() || !peer_key.is_empty() {
+            if peer_ca.is_empty() || peer_cert.is_empty() || peer_key.is_empty() {
+                std.sys.Stdio.eprintln("b4 node: --peer-ca, --peer-cert, and --peer-key must all be provided")
+                return 2u8
+            }
+            let pt = chunk.PeerTlsConfig { ca_cert: peer_ca, cert_file: peer_cert, key_file: peer_key, server_name: "localhost" }
+            return try { chunk.run_storage_daemon_mtls(h, p, data_dir, name, pt)? } catch {
+                chunk.Error.IoFailed => { std.sys.Stdio.eprintln("b4 node: I/O error"); 1u8 }
+                chunk.Error.InvalidConfig => { std.sys.Stdio.eprintln("b4 node: invalid mTLS config"); 2u8 }
+                _ => { std.sys.Stdio.eprintln("b4 node: storage error"); 1u8 }
+            }
         }
         return try { chunk.run_storage_daemon(h, p, data_dir, name)? } catch {
             chunk.Error.IoFailed => { std.sys.Stdio.eprintln("b4 node: I/O error"); 1u8 }
@@ -207,6 +225,10 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let anon = base.allow_anonymous
         let tls_cert = base.tls_cert.clone()
         let tls_key = base.tls_key.clone()
+        let peer_ca = ""
+        let peer_cert = ""
+        let peer_key = ""
+        let peer_sni = "localhost"
 
         let i = 1u64
         while i < args.len() {
@@ -233,8 +255,22 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
                 i = i + 2u64
             } else if args[i] == "--tls-cert" && i + 1u64 < args.len() { tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--tls-key" && i + 1u64 < args.len() { tls_key = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-ca" && i + 1u64 < args.len() { peer_ca = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-cert" && i + 1u64 < args.len() { peer_cert = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-key" && i + 1u64 < args.len() { peer_key = args[i + 1u64].clone(); i = i + 2u64 }
+            else if args[i] == "--peer-sni" && i + 1u64 < args.len() { peer_sni = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--anon" { anon = true; i = i + 1u64 }
             else { i = i + 1u64 }
+        }
+
+        let peer_tls: Option<chunk.PeerTlsConfig> = if !peer_ca.is_empty() || !peer_cert.is_empty() || !peer_key.is_empty() {
+            if peer_ca.is_empty() || peer_cert.is_empty() || peer_key.is_empty() {
+                std.sys.Stdio.eprintln("b4 server: --peer-ca, --peer-cert, and --peer-key must all be provided")
+                return 2u8
+            }
+            .Some(chunk.PeerTlsConfig { ca_cert: peer_ca, cert_file: peer_cert, key_file: peer_key, server_name: peer_sni })
+        } else {
+            .None
         }
 
         let cfg = server.Config {
@@ -253,6 +289,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             parity_shards,
             storage_nodes,
             bloodpact_addrs,
+            peer_tls,
         }
         return try { server.run(cfg)? } catch {
             server.RunError { detail } => {

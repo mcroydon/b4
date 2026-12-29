@@ -36,6 +36,7 @@ pub struct Config {
     pub data_shards: u32
     pub parity_shards: u32
     pub storage_nodes: Vec<str>
+    pub peer_tls: Option<PeerTlsConfig> = .None
 }
 
 pub struct ReadResult {
@@ -99,7 +100,7 @@ pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
 
 /// Writes `payload` either to local atomic storage (scale-down) or striped across `k+m` (4+2)
 /// `b4 node` storage daemons via Reed-Solomon erasure coding (scale-up).
-pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Fs, std.sys.Net } fails { Error } {
+pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
     if !is_safe_id(blob_id) { fail Error.InvalidShardId }
 
     // Scale-down path: no remote storage daemons -> local atomic content-addressed chunk.
@@ -147,7 +148,7 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
     for i in 0u64..total {
         let sh = stripe.shards[i]
         let sid = "${blob_id}_s${i}"
-        if http_put_shard(targets[i], sid, sh.data) {
+        if http_put_shard(targets[i], config.peer_tls, sid, sh.data) {
             written = written + 1u64
         }
         locations.push(ShardLocation {
@@ -173,7 +174,7 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
 
 /// Reads and verifies `manifest` bytes, reconstructing missing or bit-flipped Reed-Solomon
 /// shards on the fly and automatically healing degraded storage daemons!
-pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Fs, std.sys.Net } fails { Error } {
+pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
     if !is_safe_id(manifest.blob_id) { fail Error.InvalidShardId }
 
     // Scale-down local read + BLAKE3 verification.
@@ -208,7 +209,7 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
     for i in 0u64..k.to_u64() {
         let loc = manifest.locations[i]
         let sid = "${manifest.blob_id}_s${i}"
-        match http_get_shard(loc.node_addr, sid) {
+        match http_get_shard(loc.node_addr, config.peer_tls, sid) {
             .Some(bytes) => {
                 let sh = rs.Shard {
                     index: i.to_u32(),
@@ -239,7 +240,7 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
     for i in k.to_u64()..total {
         let loc = manifest.locations[i]
         let sid = "${manifest.blob_id}_s${i}"
-        match http_get_shard(loc.node_addr, sid) {
+        match http_get_shard(loc.node_addr, config.peer_tls, sid) {
             .Some(bytes) => {
                 let sh = rs.Shard {
                     index: i.to_u32(),
@@ -268,7 +269,7 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
         let idx = rsh.index.to_u64()
         if idx < manifest.locations.len() {
             let sid = "${manifest.blob_id}_s${idx}"
-            if http_put_shard(manifest.locations[idx].node_addr, sid, rsh.data) {
+            if http_put_shard(manifest.locations[idx].node_addr, config.peer_tls, sid, rsh.data) {
                 healed = healed + 1u64
             }
         }
@@ -278,7 +279,7 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
 }
 
 /// Deletes a blob's local file or distributed shards (best-effort across storage daemons).
-pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Fs, std.sys.Net } {
+pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     if !is_safe_id(manifest.blob_id) { return }
     if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
         let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
@@ -287,7 +288,7 @@ pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Fs, s
     }
     for i in 0u64..manifest.locations.len() {
         let sid = "${manifest.blob_id}_s${i}"
-        let _ = http_delete_shard(manifest.locations[i].node_addr, sid)
+        let _ = http_delete_shard(manifest.locations[i].node_addr, config.peer_tls, sid)
     }
 }
 
@@ -361,24 +362,36 @@ priv fn http_exchange(addr_str: str, method: str, path: str, body: [u8]) -> Opti
     .Some((code, resp_body))
 }
 
-priv fn http_put_shard(node_addr: str, sid: str, data: [u8]) -> bool needs { std.sys.Net } {
-    match http_exchange(node_addr, "PUT", "/v1/shard/${sid}", data) {
+priv fn http_put_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let resp = match peer_tls {
+        .Some(pt) => peer_mtls_exchange(node_addr, pt, "PUT", "/v1/shard/${sid}", data)
+        .None => http_exchange(node_addr, "PUT", "/v1/shard/${sid}", data)
+    }
+    match resp {
         .Some((code, _)) => code == 200u16 || code == 201u16
         .None => false
     }
 }
 
-priv fn http_get_shard(node_addr: str, sid: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+priv fn http_get_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let empty: [u8; 0] = []
-    match http_exchange(node_addr, "GET", "/v1/shard/${sid}", empty) {
+    let resp = match peer_tls {
+        .Some(pt) => peer_mtls_exchange(node_addr, pt, "GET", "/v1/shard/${sid}", empty)
+        .None => http_exchange(node_addr, "GET", "/v1/shard/${sid}", empty)
+    }
+    match resp {
         .Some((code, body)) => if code == 200u16 { .Some(body) } else { .None }
         .None => .None
     }
 }
 
-priv fn http_delete_shard(node_addr: str, sid: str) -> bool needs { std.sys.Net } {
+priv fn http_delete_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let empty: [u8; 0] = []
-    match http_exchange(node_addr, "DELETE", "/v1/shard/${sid}", empty) {
+    let resp = match peer_tls {
+        .Some(pt) => peer_mtls_exchange(node_addr, pt, "DELETE", "/v1/shard/${sid}", empty)
+        .None => http_exchange(node_addr, "DELETE", "/v1/shard/${sid}", empty)
+    }
+    match resp {
         .Some((code, _)) => code == 200u16 || code == 204u16 || code == 404u16
         .None => false
     }

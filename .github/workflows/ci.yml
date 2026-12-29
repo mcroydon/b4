@@ -55,3 +55,6 @@ jobs:
           python3 -m venv .cache/venv
           .cache/venv/bin/pip install -q boto3
           .cache/venv/bin/python3 tools/conformance/s3_and_rs_probe.py
+
+      - name: Run v0.3.0 Chaos, Adversarial S3 Security, OpenTelemetry & Peer mTLS 1.3 suite
+        run: python3 conformance/chaos_security_probe.py ./target/b4
