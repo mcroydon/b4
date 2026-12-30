@@ -53,6 +53,14 @@ pub struct ScrubReport {
     pub repaired_shards: u64
 }
 
+@derive(Copy)
+pub struct RebalanceReport {
+    pub objects_checked: u64
+    pub objects_rebalanced: u64
+    pub shards_moved: u64
+    pub shards_reconstructed: u64
+}
+
 pub struct Stats {
     pub buckets: u64
     pub objects: u64
@@ -61,6 +69,8 @@ pub struct Stats {
     pub scrub_runs_total: u64
     pub scrub_shards_checked: u64
     pub scrub_repairs_total: u64
+    pub rebalance_runs_total: u64
+    pub rebalance_shards_moved: u64
     pub stripe_bytes: u64
     pub data_shards: u32
     pub parity_shards: u32
@@ -76,6 +86,8 @@ pub struct B4Store {
     pub scrub_runs_total: u64
     pub scrub_shards_checked: u64
     pub scrub_repairs_total: u64
+    pub rebalance_runs_total: u64
+    pub rebalance_shards_moved: u64
 }
 
 pub fn B4Store.open(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>) -> B4Store needs { std.sys.Fs } {
@@ -88,6 +100,8 @@ pub fn B4Store.open(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>) -> B4
         scrub_runs_total: 0u64,
         scrub_shards_checked: 0u64,
         scrub_repairs_total: 0u64,
+        rebalance_runs_total: 0u64,
+        rebalance_shards_moved: 0u64,
     }
 }
 
@@ -127,6 +141,8 @@ pub fn B4Store.stats(this: B4Store) -> Stats {
         scrub_runs_total: this.scrub_runs_total,
         scrub_shards_checked: this.scrub_shards_checked,
         scrub_repairs_total: this.scrub_repairs_total,
+        rebalance_runs_total: this.rebalance_runs_total,
+        rebalance_shards_moved: this.rebalance_shards_moved,
         stripe_bytes: if this.chunk_config.stripe_bytes == 0u64 { chunk.DEFAULT_STRIPE_BYTES } else { this.chunk_config.stripe_bytes },
         data_shards: this.chunk_config.data_shards,
         parity_shards: this.chunk_config.parity_shards,
@@ -191,6 +207,72 @@ pub fn B4Store.scrub_all(mut this: B4Store) -> ScrubReport needs { std.sys.Clock
         corrupt_shards: corrupt,
         repaired_shards: repaired,
     }
+}
+
+/// Adds a new storage daemon address to the active HRW cluster ring (idempotent).
+pub fn B4Store.add_storage_node(mut this: B4Store, addr: str) -> bool {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() { return false }
+    for i in 0u64..this.chunk_config.storage_nodes.len() {
+        if this.chunk_config.storage_nodes[i] == trimmed { return false }
+    }
+    this.chunk_config.storage_nodes.push(trimmed)
+    true
+}
+
+/// Rebalances all active objects onto the current HRW `storage_nodes` ring, migrating shards
+/// and persisting updated object manifests cleanly.
+pub fn B4Store.rebalance_all(mut this: B4Store) -> RebalanceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let checked = 0u64
+    let rebalanced = 0u64
+    let moved = 0u64
+    let reconstructed = 0u64
+    let n = this.meta_store.objects.len()
+    for i in 0u64..n {
+        if !this.meta_store.objects[i].is_delete_marker {
+            checked = checked + 1u64
+            let m = this.meta_store.objects[i].manifest.clone()
+            let res = chunk.rebalance_blob(this.chunk_config, m)
+            if res.changed {
+                this.meta_store.objects[i].manifest = res.manifest
+                rebalanced = rebalanced + 1u64
+                moved = moved + res.shards_moved
+                reconstructed = reconstructed + res.shards_reconstructed
+            }
+        }
+    }
+    this.rebalance_runs_total = this.rebalance_runs_total + 1u64
+    this.rebalance_shards_moved = this.rebalance_shards_moved + moved
+    if rebalanced > 0u64 {
+        this.meta_store.save()
+    }
+    RebalanceReport {
+        objects_checked: checked,
+        objects_rebalanced: rebalanced,
+        shards_moved: moved,
+        shards_reconstructed: reconstructed,
+    }
+}
+
+/// Decommissions `addr` from the active cluster ring (preserving minimum `k + m` RS capacity)
+/// and immediately migrates/reconstructs every shard off it onto surviving nodes.
+pub fn B4Store.decommission_storage_node(mut this: B4Store, addr: str) -> Option<RebalanceReport> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let k = if this.chunk_config.data_shards == 0u32 { 4u32 } else { this.chunk_config.data_shards }
+    let min_nodes = (k + this.chunk_config.parity_shards).to_u64()
+    let found = false
+    let remaining: Vec<str> = []
+    for i in 0u64..this.chunk_config.storage_nodes.len() {
+        if this.chunk_config.storage_nodes[i] == addr {
+            found = true
+        } else {
+            remaining.push(this.chunk_config.storage_nodes[i].clone())
+        }
+    }
+    if !found || remaining.len() < min_nodes {
+        return .None
+    }
+    this.chunk_config.storage_nodes = remaining
+    .Some(this.rebalance_all())
 }
 
 pub fn B4Store.create_bucket(mut this: B4Store, name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {

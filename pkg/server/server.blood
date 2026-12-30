@@ -422,13 +422,47 @@ priv fn handle_s3_request(
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let mtls_flag = if config.peer_tls is .Some(_) { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"rebalance_runs_total\":${st.rebalance_runs_total},\"rebalance_shards_moved\":${st.rebalance_shards_moved},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
         return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head, head_content_length: .None }
     }
     if raw_path == "/_b4/scrub" && method == "POST" {
         let rep = store.scrub_all()
         let j = "{\"ok\":true,\"objects_scrubbed\":${rep.objects_scrubbed},\"shards_checked\":${rep.shards_checked},\"corrupt_shards\":${rep.corrupt_shards},\"repaired_shards\":${rep.repaired_shards}}\n"
         return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+    }
+    if raw_path == "/_b4/nodes" && method == "GET" {
+        let arr = ""
+        for i in 0u64..store.chunk_config.storage_nodes.len() {
+            if i > 0u64 { arr = "${arr}," }
+            arr = "${arr}\"${store.chunk_config.storage_nodes[i]}\""
+        }
+        let j = "{\"ok\":true,\"nodes\":[${arr}],\"count\":${store.chunk_config.storage_nodes.len()},\"data_shards\":${store.chunk_config.data_shards},\"parity_shards\":${store.chunk_config.parity_shards}}\n"
+        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+    }
+    if raw_path == "/_b4/nodes/add" && method == "POST" {
+        let addr = query_val(query, "addr")
+        let added = store.add_storage_node(addr)
+        let ok_s = if added { "true" } else { "false" }
+        let j = "{\"ok\":${ok_s},\"added\":\"${addr}\",\"storage_nodes\":${store.chunk_config.storage_nodes.len()}}\n"
+        return HttpResponse { status: if added { "200 OK" } else { "400 Bad Request" }, content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+    }
+    if raw_path == "/_b4/rebalance" && method == "POST" {
+        let rep = store.rebalance_all()
+        let j = "{\"ok\":true,\"objects_checked\":${rep.objects_checked},\"objects_rebalanced\":${rep.objects_rebalanced},\"shards_moved\":${rep.shards_moved},\"shards_reconstructed\":${rep.shards_reconstructed},\"storage_nodes\":${store.chunk_config.storage_nodes.len()}}\n"
+        return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+    }
+    if raw_path == "/_b4/decommission" && method == "POST" {
+        let addr = query_val(query, "addr")
+        match store.decommission_storage_node(addr) {
+            .Some(rep) => {
+                let j = "{\"ok\":true,\"decommissioned\":\"${addr}\",\"objects_checked\":${rep.objects_checked},\"objects_rebalanced\":${rep.objects_rebalanced},\"shards_moved\":${rep.shards_moved},\"shards_reconstructed\":${rep.shards_reconstructed},\"storage_nodes\":${store.chunk_config.storage_nodes.len()}}\n"
+                return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+            }
+            .None => {
+                let j = "{\"ok\":false,\"error\":\"cannot_decommission\",\"addr\":\"${addr}\",\"storage_nodes\":${store.chunk_config.storage_nodes.len()}}\n"
+                return HttpResponse { status: "400 Bad Request", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head: false, head_content_length: .None }
+            }
+        }
     }
 
     let host_hdr = find_hdr(headers, "host")

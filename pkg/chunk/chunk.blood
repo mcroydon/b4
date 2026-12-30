@@ -54,6 +54,13 @@ pub struct ScrubOutcome {
     pub repaired_shards: u64
 }
 
+pub struct RebalanceOutcome {
+    pub manifest: BlobManifest
+    pub shards_moved: u64
+    pub shards_reconstructed: u64
+    pub changed: bool
+}
+
 /// Validates that a blob/shard ID contains only safe `[a-zA-Z0-9._-]` characters (blocks path traversal).
 pub fn is_safe_id(id: str) -> bool {
     let b = std.bytes.of_str(id)
@@ -440,6 +447,131 @@ pub fn scrub_blob(config: Config, manifest: BlobManifest) -> ScrubOutcome needs 
     }
 
     ScrubOutcome { checked_shards: checked, corrupt_shards: corrupt, repaired_shards: repaired }
+}
+
+priv fn node_list_contains(nodes: Vec<str>, addr: str) -> bool {
+    for i in 0u64..nodes.len() {
+        if nodes[i] == addr { return true }
+    }
+    false
+}
+
+/// Migrates and re-replicates any shards of `manifest` whose placement no longer matches
+/// the active HRW `config.storage_nodes` ring (e.g., after adding a node or decommissioning
+/// a live or crashed storage daemon). Works even when up to `m` source nodes are already dead.
+pub fn rebalance_blob(config: Config, manifest: BlobManifest) -> RebalanceOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if !is_safe_id(manifest.blob_id) || manifest.locations.is_empty() {
+        return RebalanceOutcome { manifest: manifest.clone(), shards_moved: 0u64, shards_reconstructed: 0u64, changed: false }
+    }
+    if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
+        return RebalanceOutcome { manifest: manifest.clone(), shards_moved: 0u64, shards_reconstructed: 0u64, changed: false }
+    }
+    let k = manifest.data_shards
+    let m = manifest.parity_shards
+    let total = (k + m).to_u64()
+    if total == 0u64 || (manifest.locations.len() % total) != 0u64 || config.storage_nodes.len() < total {
+        return RebalanceOutcome { manifest: manifest.clone(), shards_moved: 0u64, shards_reconstructed: 0u64, changed: false }
+    }
+    let codec_res: Result<rs.Codec, rs.Error> = try { .Ok(rs.Codec.new(k, m)?) } catch { e => .Err(e) }
+    let .Ok(codec) = codec_res else {
+        return RebalanceOutcome { manifest: manifest.clone(), shards_moved: 0u64, shards_reconstructed: 0u64, changed: false }
+    }
+
+    let num_stripes = manifest.locations.len() / total
+    let sbytes = if manifest.stripe_bytes > 0u64 { manifest.stripe_bytes } else { manifest.original_len }
+    let updated = manifest.clone()
+    let moved = 0u64
+    let reconstructed = 0u64
+    let changed = false
+
+    for c in 0u64..num_stripes {
+        let loc_base = c * total
+        let target_nodes = if num_stripes <= 1u64 {
+            select_nodes_hrw(config.storage_nodes, manifest.blob_id, total)
+        } else {
+            select_nodes_hrw(config.storage_nodes, "${manifest.blob_id}_c${c}", total)
+        }
+
+        // Check if any shard in this stripe is off its target HRW node or on a decommissioned node.
+        let needs_move = for i in 0u64..total {
+            let cur_addr = updated.locations[loc_base + i].node_addr
+            if cur_addr != target_nodes[i] || !node_list_contains(config.storage_nodes, cur_addr) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !needs_move { continue }
+
+        let off = c * sbytes
+        let stripe_orig_len = if num_stripes == 1u64 {
+            manifest.original_len
+        } else if off + sbytes <= manifest.original_len {
+            sbytes
+        } else if off < manifest.original_len {
+            manifest.original_len - off
+        } else {
+            0u64
+        }
+
+        // Read all intact shards from their current locations (reconstructing any lost on dead nodes!).
+        let candidates: Vec<Option<rs.Shard>> = Vec.with_capacity(total)
+        for _ in 0u64..total { candidates.push(.None) }
+        let intact = 0u64
+        for i in 0u64..total {
+            let loc = updated.locations[loc_base + i]
+            let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+            match http_get_shard(loc.node_addr, config.peer_tls, sid) {
+                .Some(bytes) => {
+                    let sh = rs.Shard {
+                        index: i.to_u32(),
+                        checksum: rs.ShardHash { lo: loc.checksum_lo, hi: loc.checksum_hi },
+                        data: bytes,
+                    }
+                    if sh.verify() {
+                        intact = intact + 1u64
+                        candidates[i] = .Some(sh)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if intact < k.to_u64() { continue }
+
+        // If any shard is missing (e.g., decommissioned node already dead), reconstruct via Cauchy RS!
+        if intact < total {
+            let dec_res: Result<rs.DecodedStripe, rs.Error> = try { .Ok(codec.decode(candidates, stripe_orig_len)?) } catch { e => .Err(e) }
+            if move dec_res is .Ok(dec) {
+                for rsh in move dec.repaired_shards {
+                    let ridx = rsh.index.to_u64()
+                    if ridx < total {
+                        candidates[ridx] = .Some(move rsh)
+                        reconstructed = reconstructed + 1u64
+                    }
+                }
+            }
+        }
+
+        // Push every misplaced shard onto its new HRW target node and clean up the old copy.
+        for i in 0u64..total {
+            let new_addr = target_nodes[i]
+            if updated.locations[loc_base + i].node_addr == new_addr { continue }
+            match candidates[i] {
+                .Some(sh) => {
+                    let sid = shard_id_for(manifest.blob_id, num_stripes, c, i)
+                    if http_put_shard(new_addr, config.peer_tls, sid, sh.data) {
+                        let old_addr = std.mem.replace(mut updated.locations[loc_base + i].node_addr, new_addr.clone())
+                        moved = moved + 1u64
+                        changed = true
+                        let _ = http_delete_shard(old_addr, config.peer_tls, sid)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    RebalanceOutcome { manifest: updated, shards_moved: moved, shards_reconstructed: reconstructed, changed }
 }
 
 /// Deletes a blob's local file or distributed multi-stripe shards (best-effort across storage daemons).
