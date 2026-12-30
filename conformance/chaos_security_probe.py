@@ -67,18 +67,16 @@ def gen_pki(tmpdir, prefix="cluster"):
         if r.returncode != 0:
             raise RuntimeError(f"openssl {' '.join(args)} failed: {r.stderr}")
 
-    run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key])
-    run_ssl(["req", "-new", "-x509", "-sha256", "-days", "2", "-key", ca_key, "-config", ca_cfg, "-out", ca_crt])
+    run_ssl(["genpkey", "-algorithm", "ED25519", "-out", ca_key])
+    run_ssl(["req", "-new", "-x509", "-days", "2", "-key", ca_key, "-config", ca_cfg, "-out", ca_crt])
 
     def issue(name):
-        raw_k = os.path.join(tmpdir, f"{prefix}_{name}_raw.key")
         key = os.path.join(tmpdir, f"{prefix}_{name}.key")
         csr = os.path.join(tmpdir, f"{prefix}_{name}.csr")
         crt = os.path.join(tmpdir, f"{prefix}_{name}.crt")
-        run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", raw_k])
-        run_ssl(["pkcs8", "-topk8", "-nocrypt", "-in", raw_k, "-out", key])
-        run_ssl(["req", "-new", "-sha256", "-key", key, "-subj", f"/CN={name}", "-out", csr])
-        run_ssl(["x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext_cfg, "-out", crt])
+        run_ssl(["genpkey", "-algorithm", "ED25519", "-out", key])
+        run_ssl(["req", "-new", "-key", key, "-subj", f"/CN={name}", "-out", csr])
+        run_ssl(["x509", "-req", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext_cfg, "-out", crt])
         return crt, key
 
     return ca_crt, issue
@@ -368,6 +366,25 @@ def main():
             "mtls:untrusted_rogue_peer_cert_rejected",
             r_emb.status == 200 and r_ep.status >= 500,
             f"rogue_put_status={r_ep.status}",
+        )
+
+        # 5. HTTP/2 (`h2c` prior-knowledge) S3 bucket/object roundtrip + health check
+        r_h2_put = subprocess.run(
+            ["curl", "-sS", "-i", "--http2-prior-knowledge", "-X", "PUT", f"http://127.0.0.1:{mtls_gw_port}/secure/h2obj.txt", "--data-binary", "hello-b4-http2"],
+            capture_output=True, text=True, timeout=5,
+        )
+        r_h2_get = subprocess.run(
+            ["curl", "-sS", "-i", "--http2-prior-knowledge", f"http://127.0.0.1:{mtls_gw_port}/secure/h2obj.txt"],
+            capture_output=True, text=True, timeout=5,
+        )
+        r_h2_hlth = subprocess.run(
+            ["curl", "-sS", "--http2-prior-knowledge", f"http://127.0.0.1:{mtls_gw_port}/_b4/health"],
+            capture_output=True, text=True, timeout=5,
+        )
+        check(
+            "h2c:s3_put_get_and_awslc_health",
+            ("HTTP/2 200" in r_h2_put.stdout) and ("HTTP/2 200" in r_h2_get.stdout) and ("hello-b4-http2" in r_h2_get.stdout) and ('"http2":true' in r_h2_hlth.stdout) and ('"crypto_backend":"blood-crypto-awslc"' in r_h2_hlth.stdout),
+            f"put_ok={'HTTP/2 200' in r_h2_put.stdout} get_ok={'hello-b4-http2' in r_h2_get.stdout}",
         )
     finally:
         for p in procs:

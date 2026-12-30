@@ -4,7 +4,7 @@
 /// Tagging, CORS, Bucket Policies, Lifecycle, and R2 Public Buckets.
 Package {
     name: "server"
-    version: "0.3.1"
+    version: "0.3.6"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
@@ -14,9 +14,11 @@ Package {
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

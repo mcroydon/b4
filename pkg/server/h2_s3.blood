@@ -1,0 +1,149 @@
+/// HTTP/2 (`h2` ALPN over AWS-LC TLS 1.3 and `h2c` prior-knowledge) S3/R2 adapter for `b4`.
+///
+/// Uses Blood's pure-Blood sans-I/O `http.H2Conn` (`H2Mode.Buffered`) so S3/R2 clients (`curl --http2`,
+/// `bloodbal`, SDKs) can multiplex concurrent bucket & object requests over a single TLS 1.3 or TCP socket.
+namespace server;
+
+priv fn h2_has_full_preface(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.len() < pref.len() { return false }
+    std.bytes.eq(buf[0u64..pref.len()], pref)
+}
+
+priv fn h2_is_preface_prefix(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.is_empty() || buf.len() >= pref.len() { return false }
+    std.bytes.eq(buf, pref[0u64..buf.len()])
+}
+
+priv fn h2_status_code_of(status: str) -> str {
+    let b = std.bytes.of_str(status)
+    let end = for i in 0u64..b.len() {
+        if b[i] == 32u8 { break i }
+    } else {
+        b.len()
+    }
+    if end == 3u64 { std.text.from_utf8_lossy(b[0u64..3u64]) } else { "200" }
+}
+
+priv fn h2_open_s3_conn(
+    raw_fd: i32,
+    mut st: SlotTls,
+    mut wire_tx: std.bytes.Bytes,
+) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let key = try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
+    }
+    let cfg = http.H2Config {
+        mode: .Buffered,
+        max_streams: 128u32,
+        max_body: MAX_REQ_BODY,
+        max_send_body: MAX_REQ_BODY + 65_536u64,
+        max_buffered: MAX_REQ_BODY + 1_048_576u64,
+        max_send_buffered: MAX_REQ_BODY + 1_048_576u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let c = http.H2Conn.open_with_key(.Server, cfg, key, mut out)
+    let empty: [u8; 0] = []
+    if !out.is_empty() && !send_raw_conn(raw_fd, mut st, mut wire_tx, out.view_of(), empty) {
+        return .None
+    }
+    .Some(move c)
+}
+
+/// Converts an inbound HTTP/2 request `H2Message` into `(method, target, Vec<sigv4.HeaderKV>, body)`.
+priv fn h2_msg_to_s3_req(move msg: http.H2Message) -> (str, str, Vec<sigv4.HeaderKV>, Vec<u8>) {
+    let method = ""
+    let target = "/"
+    let authority = ""
+    let has_host = false
+    let hdrs: Vec<sigv4.HeaderKV> = []
+    for i in 0u64..msg.headers.len() {
+        let nb = msg.headers[i].name.view_of()
+        let vb = msg.headers[i].value.view_of()
+        if std.bytes.eq(nb, std.bytes.of_str(":method")) {
+            method = std.text.from_utf8_lossy(vb)
+        } else if std.bytes.eq(nb, std.bytes.of_str(":path")) {
+            target = std.text.from_utf8_lossy(vb)
+        } else if std.bytes.eq(nb, std.bytes.of_str(":authority")) {
+            authority = std.text.from_utf8_lossy(vb)
+        } else if !nb.is_empty() && nb[0u64] != 58u8 {
+            let k = std.text.from_utf8_lossy(nb)
+            let v = std.text.from_utf8_lossy(vb)
+            if k == "host" { has_host = true }
+            hdrs.push(sigv4.HeaderKV { name: k, value: v })
+        }
+    }
+    if !has_host && !authority.is_empty() {
+        hdrs.push(sigv4.HeaderKV { name: "host", value: authority })
+    }
+    (method, target, hdrs, msg.body)
+}
+
+/// Serializes an `HttpResponse` as an HTTP/2 response on `stream_id` and flushes over TLS 1.3 or TCP.
+priv fn send_h2_s3_response(
+    raw_fd: i32,
+    mut st: SlotTls,
+    mut wire_tx: std.bytes.Bytes,
+    mut h2_opt: Option<http.H2Conn>,
+    stream_id: u32,
+    resp: HttpResponse,
+    req_id: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let taken = std.mem.replace(mut h2_opt, .None)
+    let .Some(c) = move taken else { return false }
+    let code = h2_status_code_of(resp.status)
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str(code)),
+        http.H2Field.new(std.bytes.of_str("server"), std.bytes.of_str("B4/${rs.B4_VERSION}")),
+        http.H2Field.new(std.bytes.of_str("x-amz-request-id"), std.bytes.of_str(req_id)),
+        http.H2Field.new(std.bytes.of_str("x-content-type-options"), std.bytes.of_str("nosniff")),
+    ]
+    if !resp.content_type.is_empty() {
+        fields.push(http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str(resp.content_type)))
+    }
+    if !resp.extra_headers.is_empty() {
+        let lines = resp.extra_headers.split("\r\n")
+        for li in 0u64..lines.len() {
+            let ln = lines[li].trim()
+            if ln.is_empty() { continue }
+            let lb = std.bytes.of_str(ln)
+            let col: Option<u64> = for k in 0u64..lb.len() {
+                if lb[k] == 58u8 { break .Some(k) }
+            } else {
+                .None
+            }
+            if col is .Some(ci) && ci > 0u64 {
+                let name_low = ascii_lower(std.text.from_utf8_lossy(lb[0u64..ci]).trim())
+                let val = std.text.from_utf8_lossy(lb[(ci + 1u64)..lb.len()]).trim()
+                if name_low != "connection" && name_low != "transfer-encoding" && name_low != "keep-alive" && name_low != "content-length" {
+                    fields.push(http.H2Field.new(std.bytes.of_str(name_low), std.bytes.of_str(val)))
+                }
+            }
+        }
+    }
+    let clen = match resp.head_content_length {
+        .Some(n) => n
+        .None => resp.body.len()
+    }
+    let body_out: Vec<u8> = if resp.is_head || code == "204" || code == "304" {
+        []
+    } else {
+        resp.body
+    }
+    if code != "204" && code != "304" {
+        fields.push(http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${clen}")))
+    }
+    let msg = http.H2Message { headers: move fields, body: move body_out, trailers: [] }
+    let out = std.bytes.Bytes.with_capacity(256u64 + msg.body.len())
+    let ok = try {
+        c.respond(stream_id, move msg, mut out)?
+        true
+    } catch { http.H2Error { .. } => false }
+    h2_opt = .Some(move c)
+    if !ok { return false }
+    let empty: [u8; 0] = []
+    send_raw_conn(raw_fd, mut st, mut wire_tx, out.view_of(), empty)
+}

@@ -81,6 +81,7 @@ priv struct HttpResponse {
 priv fn close_conn(
     mut conns: Vec<HttpConn>,
     mut slot_tls: Vec<SlotTls>,
+    mut conn_h2: Vec<Option<http.H2Conn>>,
     mut poll: std.sys.Poller,
     idx: u64,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
@@ -90,6 +91,7 @@ priv fn close_conn(
     conns[idx].raw_fd = -1i32
     conns[idx].rx.clear()
     conns[idx].wire_rx.clear()
+    conn_h2[idx] = .None
     slot_tls_replace(mut slot_tls[idx], SlotTls.Plain, mut conns[idx].wire_tx, false)
     conns[idx].wire_tx.clear()
     conns[idx].sent_continue = false
@@ -312,7 +314,7 @@ priv fn verify_auth(
     body: [u8],
     is_public_get: bool,
     now_s: i64,
-) -> Option<str> {
+) -> Option<str> needs { crypto.Crypto } {
     let keys = effective_keys(config)
     if config.allow_anonymous || keys.is_empty() || is_public_get {
         return .None
@@ -415,7 +417,7 @@ priv fn handle_s3_request(
     raw_body: [u8],
     req_id: str,
     now_s: i64,
-) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let is_head = method == "HEAD"
 
     // Built-in B4 health, telemetry & proactive scrubber endpoints.
@@ -424,7 +426,7 @@ priv fn handle_s3_request(
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let mtls_flag = if config.peer_tls is .Some(_) { "true" } else { "false" }
         let sq_flag = if st.sqlite_index { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"meta_sqlite\":${sq_flag},\"indexed_list_queries\":${st.indexed_list_queries},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"rebalance_runs_total\":${st.rebalance_runs_total},\"rebalance_shards_moved\":${st.rebalance_shards_moved},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"http2\":true,\"crypto_backend\":\"blood-crypto-awslc\",\"peer_mtls\":${mtls_flag},\"meta_sqlite\":${sq_flag},\"indexed_list_queries\":${st.indexed_list_queries},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"rebalance_runs_total\":${st.rebalance_runs_total},\"rebalance_shards_moved\":${st.rebalance_shards_moved},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
         return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head, head_content_length: .None }
     }
     if raw_path == "/_b4/scrub" && method == "POST" {
@@ -911,8 +913,8 @@ priv fn parse_content_length_strict(headers: Vec<sigv4.HeaderKV>) -> Option<Opti
     .Some(seen)
 }
 
-/// Runs the S3/R2 HTTP/1.1 (or native TLS 1.3 HTTPS) server (`b4 server`).
-pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls } fails { RunError } {
+/// Runs the S3/R2 HTTP/1.1 + HTTP/2 (`h2` ALPN over AWS-LC TLS 1.3 & `h2c`) server (`b4 server`).
+pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto } fails { RunError } {
     let chunk_cfg = chunk.Config {
         data_dir: config.data_dir.clone(),
         data_shards: config.data_shards,
@@ -958,13 +960,15 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
 
     let conns: Vec<HttpConn> = Vec.with_capacity(MAX_CONNS)
     let slot_tls = Vec.new_linear<SlotTls>()
+    let conn_h2: Vec<Option<http.H2Conn>> = Vec.with_capacity(MAX_CONNS)
     for _ in 0u64..MAX_CONNS {
         conns.push(HttpConn.empty())
         slot_tls.push_linear(SlotTls.Plain)
+        conn_h2.push(.None)
     }
     defer {
         for i in 0u64..MAX_CONNS {
-            if conns[i].alive { close_conn(mut conns, mut slot_tls, mut poll, i) }
+            if conns[i].alive { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, i) }
         }
         Vec.drain_with(move slot_tls) { move st =>
             let scratch = std.bytes.Bytes.new()
@@ -1001,7 +1005,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                 let limit_ns = if conns[ci].rx.len() > 0u64 { HEADER_TIMEOUT_NS } else { IDLE_TIMEOUT_NS }
                 let idle_exp = loop_now_ns >= conns[ci].last_active_ns + limit_ns
                 if tls_exp || idle_exp {
-                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, ci)
                 }
             }
         }
@@ -1039,6 +1043,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                             conns[si].wire_tx.clear()
                             conns[si].sent_continue = false
                             conns[si].last_active_ns = loop_now_ns
+                            conn_h2[si] = .None
                             let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
                             break true
                         }
@@ -1079,7 +1084,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                     let _ = std.os.into_raw(move cf)
 
                     if !slot_tls_is_plain(slot_tls[si]) {
-                        let (keep_tls, peer_eof) = tls_process_incoming(
+                        let (keep_tls, peer_eof, negotiated_h2) = tls_process_incoming(
                             mut slot_tls[si],
                             mut conns[si].wire_rx,
                             mut conns[si].rx,
@@ -1088,15 +1093,110 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                         )
                         if conns[si].wire_tx.len() > 0u64 {
                             if !flush_wire_tx(conns[si].raw_fd, mut conns[si].wire_tx) {
-                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                                 continue
                             }
                         }
                         if !keep_tls {
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             continue
                         }
+                        if negotiated_h2 && conn_h2[si].is_none() {
+                            match h2_open_s3_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx) {
+                                .Some(c) => { conn_h2[si] = .Some(move c) }
+                                .None => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    continue
+                                }
+                            }
+                        }
                         if peer_eof { closed = true }
+                    }
+
+                    // Detect cleartext HTTP/2 (`h2c` prior knowledge) on plain sockets.
+                    if conn_h2[si].is_none() && slot_tls_is_plain(slot_tls[si]) && !conns[si].rx.is_empty() {
+                        if h2_has_full_preface(conns[si].rx.view_of()) {
+                            match h2_open_s3_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx) {
+                                .Some(c) => { conn_h2[si] = .Some(move c) }
+                                .None => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    continue
+                                }
+                            }
+                        } else if h2_is_preface_prefix(conns[si].rx.view_of()) {
+                            if closed { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si) }
+                            continue
+                        }
+                    }
+
+                    // Serve multiplexed HTTP/2 streams (`h2` over TLS 1.3 or cleartext `h2c`).
+                    if conn_h2[si].is_some() {
+                        while conns[si].alive && !conns[si].rx.is_empty() {
+                            let rx_copy = std.bytes.Bytes.with_capacity(conns[si].rx.len())
+                            rx_copy.push_bytes(conns[si].rx.view_of())
+                            let src = rx_copy.view_of()
+                            let at = 0u64
+                            let h2_out = std.bytes.Bytes.with_capacity(256u64)
+                            let taken_h2 = std.mem.replace(mut conn_h2[si], .None)
+                            let .Some(hc) = move taken_h2 else { break }
+                            let ev_res: Result<Option<http.H2Event>, http.H2Error> = try {
+                                .Ok(hc.receive(src, mut at, mut h2_out)?)
+                            } catch { e => .Err(e) }
+                            conn_h2[si] = .Some(move hc)
+                            if at > 0u64 {
+                                conns[si].rx.consume(at)
+                                conns[si].last_active_ns = loop_now_ns
+                            }
+                            if !h2_out.is_empty() {
+                                let empty: [u8; 0] = []
+                                if !send_raw_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, h2_out.view_of(), empty) {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                            }
+                            match move ev_res {
+                                .Ok(.Some(.Message { stream, message })) => {
+                                    let (method, target, headers, req_body) = h2_msg_to_s3_req(move message)
+                                    let qsplit = target.split("?")
+                                    let path = qsplit[0]
+                                    let query = if qsplit.len() > 1u64 { qsplit[1] } else { "" }
+                                    let (otel_sp, child_tp) = otel_start_s3(mut otel_rt, S3TraceInput {
+                                        method: method.clone(),
+                                        path: path.clone(),
+                                        traceparent: find_hdr(headers, "traceparent"),
+                                        tracestate: find_hdr(headers, "tracestate"),
+                                    })
+                                    let rid = "b4-${req_seq}"
+                                    req_seq = req_seq + 1u64
+                                    let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                                    let resp = handle_s3_request(mut store, config, method, path, query, headers, req_body, rid, now_s)
+                                    if !child_tp.is_empty() {
+                                        resp.extra_headers = "${resp.extra_headers}traceparent: ${child_tp}\r\n"
+                                    }
+                                    let resp_status = resp.status.clone()
+                                    let sent_ok = send_h2_s3_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, mut conn_h2[si], stream, resp, rid)
+                                    otel_finish_s3(mut otel_rt, move otel_sp, resp_status, loop_now_ns / 1_000_000u64)
+                                    if !sent_ok {
+                                        close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                        break
+                                    }
+                                }
+                                .Ok(.Some(.GoAway { .. })) => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                                .Ok(.Some(_)) => {}
+                                .Ok(.None) => break
+                                .Err(_) => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                            }
+                        }
+                        if closed && conns[si].alive {
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                        }
+                        continue
                     }
 
                     // Process as many complete pipelined/keep-alive requests as available in rx.
@@ -1106,13 +1206,13 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                         let .Some(hend) = hend_opt else {
                             if view.len() > MAX_HEAD_BYTES {
                                 let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("431 Request Header Fields Too Large", s3xml.ErrorInfo { code: "RequestHeaderSectionTooLarge", message: "Your request headers exceed the maximum allowed size.", resource: "/", request_id: "b4" }, false), "b4", false)
-                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             }
                             break
                         }
                         if hend > MAX_HEAD_BYTES {
                             let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("431 Request Header Fields Too Large", s3xml.ErrorInfo { code: "RequestHeaderSectionTooLarge", message: "Your request headers exceed the maximum allowed size.", resource: "/", request_id: "b4" }, false), "b4", false)
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                         let hstr = std.text.from_utf8_lossy(view[0u64..hend])
@@ -1124,12 +1224,12 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                         let cl_strict = parse_content_length_strict(headers)
                         let .Some(cl_opt) = cl_strict else {
                             let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidRequest", message: "Malformed or conflicting Content-Length header.", resource: "/", request_id: "b4" }, false), "b4", false)
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                         if has_te && (cl_opt is .Some(_)) {
                             let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("400 Bad Request", s3xml.ErrorInfo { code: "InvalidRequest", message: "Conflicting Transfer-Encoding and Content-Length headers.", resource: "/", request_id: "b4" }, false), "b4", false)
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
 
@@ -1150,7 +1250,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                             let clen = match cl_opt { .Some(v) => v, .None => 0u64 }
                             if clen > MAX_REQ_BODY {
                                 let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, s3_err("413 Payload Too Large", s3xml.ErrorInfo { code: "EntityTooLarge", message: "Proposed upload exceeds maximum allowed object size.", resource: "/", request_id: "b4" }, false), "b4", false)
-                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                                 break
                             }
                             if view.len() < hend + clen {
@@ -1164,7 +1264,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                         let lines = hstr.split("\r\n")
                         let rparts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
                         if rparts.len() < 2u64 {
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                         let method = rparts[0]
@@ -1196,13 +1296,13 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                         let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, rid, keep_alive)
                         otel_finish_s3(mut otel_rt, move otel_sp, resp_status, loop_now_ns / 1_000_000u64)
                         if !sent_ok || !keep_alive {
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                     }
 
                     if closed && conns[si].alive {
-                        close_conn(mut conns, mut slot_tls, mut poll, si)
+                        close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                     }
                 }
             }

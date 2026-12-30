@@ -1,9 +1,9 @@
-/// Peer Mutual TLS 1.3 (`pkg/tls` `tls.Tls`, `0 unsafe`) for `b4` cluster links.
+/// Peer Mutual TLS 1.3 (`pkg/tls` `tls.Tls` + `pkg/crypto` `crypto.Crypto`, `0 unsafe`) for `b4` cluster links.
 ///
 /// Combines:
 /// 1. Full TLS 1.3 server authentication via private cluster CA over `tls.Tls` (`tls.awslc.Live` at binary root)
 /// 2. In-tunnel X.509 mutual peer challenge-response (`MTLS1` / `AUTH1`): server issues a 32-byte
-///    CSPRNG challenge; client presents its CA-signed X.509 leaf DER and cryptographic signature
+///    CSPRNG challenge; client presents its CA-signed X.509 leaf DER and AWS-LC Ed25519 signature
 ///    over `"blood-mtls-v1:<hex-nonce>"`, verified by the server against the cluster CA anchor.
 namespace chunk;
 
@@ -16,6 +16,77 @@ pub struct PeerTlsConfig {
 
 priv fn zeroize_vec(mut v: Vec<u8>) {
     for i in 0u64..v.len() { v[i] = 0u8 }
+}
+
+/// Extracts an RFC 8410 Ed25519 32-byte seed from a PKCS#8 PEM private key into a linear
+/// `crypto.ed25519.SecretKey` so peer challenge proofs sign via AWS-LC (`crypto.Crypto`).
+priv fn parse_ed25519_sk_from_pem(key_pem: [u8]) -> Option<crypto.ed25519.SecretKey> {
+    let text = std.text.from_utf8_lossy(key_pem)
+    let lines = text.split("\n")
+    let b64 = std.bytes.Bytes.with_capacity(128u64)
+    let in_blk = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "-----BEGIN PRIVATE KEY-----" {
+            in_blk = true
+            continue
+        }
+        if ln == "-----END PRIVATE KEY-----" {
+            break
+        }
+        if in_blk && !ln.is_empty() {
+            b64.push_str(ln)
+        }
+    }
+    if b64.is_empty() { return .None }
+    let der = std.buf.new<u8>()
+    let ok_dec = try {
+        let _ = std.enc.base64_decode(b64.view_of(), std.enc.Base64.Standard, mut der)?
+        true
+    } catch { std.Malformed { .. } => false }
+    b64.zeroize()
+    let der_v: Vec<u8> = Vec { items: der }
+    defer { zeroize_vec(mut der_v) }
+    if !ok_dec || der_v.len() != 48u64 { return .None }
+    // RFC 8410 §7 Ed25519 OneAsymmetricKey: 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed>
+    let prefix: [u8; 16] = [0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8]
+    for pi in 0u64..16u64 {
+        if der_v[pi] != prefix[pi] { return .None }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for si in 0u64..32u64 { seed[si] = der_v[16u64 + si] }
+    let sk_res: Result<crypto.ed25519.SecretKey, crypto.Error> = try {
+        .Ok(crypto.ed25519.SecretKey.from_bytes(seed)?)
+    } catch { e => .Err(e) }
+    std.mem.volatile_zero(mut seed)
+    match move sk_res {
+        .Ok(sk) => .Some(move sk)
+        .Err(_) => .None
+    }
+}
+
+/// Verifies a signature using AWS-LC `crypto.Crypto.ed25519_verify` for Ed25519 keys,
+/// falling back to `tls.verify_signature` only for non-Ed25519 legacy certificates.
+priv fn verify_cert_or_proof_sig(
+    alg: tls.SigAlg,
+    pub_key: tls.PublicKey,
+    cert_der: [u8],
+    msg: [u8],
+    sig: [u8],
+) -> bool needs { crypto.Crypto } {
+    if pub_key is .Ed25519 { key: kspan } {
+        let kb = span_bytes(cert_der, kspan)
+        if kb.len() != 32u64 || sig.len() != 64u64 { return false }
+        let pk32: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { pk32[i] = kb[i] }
+        let sig64: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { sig64[i] = sig[i] }
+        return crypto.Crypto.ed25519_verify(pk32, msg, sig64)
+    }
+    try {
+        tls.verify_signature(alg, pub_key, cert_der, msg, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
 }
 
 priv fn vec_from_slice(src: [u8]) -> Vec<u8> {
@@ -113,7 +184,7 @@ pub fn verify_peer_proof(
     challenge_msg: [u8],
     sig: [u8],
     now_s: i64,
-) -> bool {
+) -> bool needs { crypto.Crypto } {
     let ca_chain_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try {
         .Ok(tls.cfg_chain_pem(ca_pem)?)
     } catch { e => .Err(e) }
@@ -130,10 +201,7 @@ pub fn verify_peer_proof(
         let .Ok(ca) = ca_res else { continue }
         if !ca.ca { continue }
         if !bytes_slice_eq(span_bytes(leaf_der, leaf.issuer), span_bytes(ca_der, ca.subject)) { continue }
-        let ok_chain = try {
-            tls.verify_signature(leaf.sig_alg, ca.key, ca_der, span_bytes(leaf_der, leaf.tbs), span_bytes(leaf_der, leaf.signature))?
-            true
-        } catch { tls.BadSignature { .. } => false }
+        let ok_chain = verify_cert_or_proof_sig(leaf.sig_alg, ca.key, ca_der, span_bytes(leaf_der, leaf.tbs), span_bytes(leaf_der, leaf.signature))
         if ok_chain {
             break true
         }
@@ -143,10 +211,7 @@ pub fn verify_peer_proof(
     if !ca_trusted { return false }
 
     let proof_alg = sig_alg_for_pub(leaf.key)
-    try {
-        tls.verify_signature(proof_alg, leaf.key, leaf_der, challenge_msg, sig)?
-        true
-    } catch { tls.BadSignature { .. } => false }
+    verify_cert_or_proof_sig(proof_alg, leaf.key, leaf_der, challenge_msg, sig)
 }
 
 priv fn tls_seal_and_send(fd: std.os.Fd, conn: tls.Conn, plain: [u8]) -> bool needs { std.sys.Net, tls.Tls } {
@@ -211,7 +276,7 @@ pub fn peer_mtls_exchange(
     method: str,
     path: str,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let .Some((host, port)) = parse_host_port(addr_str) else { return .None }
     let saddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => return .None }
 
@@ -222,6 +287,10 @@ pub fn peer_mtls_exchange(
     let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(ca_pem)?) } catch { e => .Err(e) }
     let .Ok(roots) = move roots_res else { zeroize_vec(mut key_pem); return .None }
 
+    let ed25519_sk_opt = parse_ed25519_sk_from_pem(key_pem)
+    defer {
+        if move ed25519_sk_opt is .Some(sk) { sk.wipe() }
+    }
     let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
         .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, [])?)
     } catch { e => .Err(e) }
@@ -286,8 +355,16 @@ pub fn peer_mtls_exchange(
     let cb = std.bytes.of_str(chal_line)
     let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
     let msg = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
-    let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(ident.key.sign(msg)?) } catch { e => .Err(e) }
-    let .Ok(sig) = sig_res else { return .None }
+    let sig: Vec<u8> = if ed25519_sk_opt is .Some(ed_sk) {
+        let sres: Result<crypto.ed25519.Signature, crypto.Error> = try { .Ok(ed_sk.sign(msg)?) } catch { e => .Err(e) }
+        let .Ok(esig) = sres else { return .None }
+        let s64 = esig.to_bytes()
+        vec_from_slice(s64[0u64..64u64])
+    } else {
+        let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(ident.key.sign(msg)?) } catch { e => .Err(e) }
+        let .Ok(s) = sig_res else { return .None }
+        s
+    }
     let leaf_der = ident.chain[0].view_of()
 
     // 3. Send client's CA-signed leaf DER + signature over challenge.
@@ -353,7 +430,7 @@ pub fn run_storage_daemon_mtls(
     data_dir: str,
     node_name: str,
     pt: PeerTlsConfig,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     ensure_dir(data_dir)?
     let shards_dir = "${data_dir}/shards"
     ensure_dir(shards_dir)?
@@ -383,7 +460,7 @@ priv fn handle_mtls_node_conn(
     shards_dir: str,
     node_name: str,
     mut shards_stored: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     defer { std.sys.Net.close_quiet(move cfd) }
     let .Some(seed) = rand_seed32() else { return }
 

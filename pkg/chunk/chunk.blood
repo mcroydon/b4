@@ -129,7 +129,7 @@ priv fn shard_id_for(blob_id: str, num_stripes: u64, stripe_idx: u64, shard_idx:
 
 /// Writes `payload` either to local atomic storage (scale-down) or striped in bounded `stripe_bytes`
 /// chunks (default 4 MiB) across `k+m` (4+2) `b4 node` storage daemons via Reed-Solomon erasure coding.
-pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     if !is_safe_id(blob_id) { fail Error.InvalidShardId }
 
     // Scale-down path: no remote storage daemons -> local atomic content-addressed chunk.
@@ -220,7 +220,7 @@ pub fn write_blob(config: Config, blob_id: str, payload: [u8]) -> BlobManifest n
 
 /// Reads and verifies `manifest` bytes across all stripes, reconstructing missing or bit-flipped
 /// Reed-Solomon shards on the fly and automatically healing degraded storage daemons!
-pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     if !is_safe_id(manifest.blob_id) { fail Error.InvalidShardId }
 
     // Scale-down local read + BLAKE3 verification.
@@ -349,7 +349,7 @@ pub fn read_blob(config: Config, manifest: BlobManifest) -> ReadResult needs { s
 
 /// Proactively verifies ALL `k + m` shards (both systematic data AND Cauchy parity!) across every
 /// stripe of `manifest`, detecting silent cold bit-rot and healing corrupt/missing shards on disk.
-pub fn scrub_blob(config: Config, manifest: BlobManifest) -> ScrubOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn scrub_blob(config: Config, manifest: BlobManifest) -> ScrubOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     if !is_safe_id(manifest.blob_id) || manifest.locations.is_empty() {
         return ScrubOutcome { checked_shards: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
     }
@@ -459,7 +459,7 @@ priv fn node_list_contains(nodes: Vec<str>, addr: str) -> bool {
 /// Migrates and re-replicates any shards of `manifest` whose placement no longer matches
 /// the active HRW `config.storage_nodes` ring (e.g., after adding a node or decommissioning
 /// a live or crashed storage daemon). Works even when up to `m` source nodes are already dead.
-pub fn rebalance_blob(config: Config, manifest: BlobManifest) -> RebalanceOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn rebalance_blob(config: Config, manifest: BlobManifest) -> RebalanceOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     if !is_safe_id(manifest.blob_id) || manifest.locations.is_empty() {
         return RebalanceOutcome { manifest: manifest.clone(), shards_moved: 0u64, shards_reconstructed: 0u64, changed: false }
     }
@@ -575,7 +575,7 @@ pub fn rebalance_blob(config: Config, manifest: BlobManifest) -> RebalanceOutcom
 }
 
 /// Deletes a blob's local file or distributed multi-stripe shards (best-effort across storage daemons).
-pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn delete_blob(config: Config, manifest: BlobManifest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     if !is_safe_id(manifest.blob_id) { return }
     if manifest.locations.len() == 1u64 && manifest.locations[0].node_addr == "local" {
         let path = "${config.data_dir}/chunks/${manifest.blob_id}.blk"
@@ -670,7 +670,7 @@ priv fn http_exchange(addr_str: str, method: str, path: str, body: [u8]) -> Opti
     .Some((code, resp_body))
 }
 
-priv fn http_put_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+priv fn http_put_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let resp = match peer_tls {
         .Some(pt) => peer_mtls_exchange(node_addr, pt, "PUT", "/v1/shard/${sid}", data)
         .None => http_exchange(node_addr, "PUT", "/v1/shard/${sid}", data)
@@ -681,7 +681,7 @@ priv fn http_put_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str
     }
 }
 
-priv fn http_get_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+priv fn http_get_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let empty: [u8; 0] = []
     let resp = match peer_tls {
         .Some(pt) => peer_mtls_exchange(node_addr, pt, "GET", "/v1/shard/${sid}", empty)
@@ -693,7 +693,7 @@ priv fn http_get_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str
     }
 }
 
-priv fn http_delete_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+priv fn http_delete_shard(node_addr: str, peer_tls: Option<PeerTlsConfig>, sid: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let empty: [u8; 0] = []
     let resp = match peer_tls {
         .Some(pt) => peer_mtls_exchange(node_addr, pt, "DELETE", "/v1/shard/${sid}", empty)

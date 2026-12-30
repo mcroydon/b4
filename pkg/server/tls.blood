@@ -107,7 +107,7 @@ priv fn load_tls_server(cert_path: str, key_path: str) -> tls.Server needs { std
     let idents = Vec.new_linear<tls.ServerIdentity>()
     idents.push_linear(move ident)
     let suites: Vec<tls.CipherSuite> = []
-    let alpn: Vec<str> = []
+    let alpn: Vec<str> = ["h2", "http/1.1"]
     let cfg = tls.ServerConfig {
         identities: move idents,
         fallback: .Some(0u64),
@@ -134,7 +134,8 @@ priv fn tls_process_incoming(
     mut plain_rx: std.bytes.Bytes,
     max_plain_rx: u64,
     mut wire_tx: std.bytes.Bytes,
-) -> (bool, bool) needs { tls.Tls } {
+) -> (bool, bool, bool) needs { tls.Tls } {
+    let negotiated_h2 = false
     if state is .Handshaking { .. } {
         let taken = std.mem.replace(mut state, SlotTls.Plain)
         match move taken {
@@ -153,15 +154,16 @@ priv fn tls_process_incoming(
                 match step_res {
                     .Ok(.NeedMore) => {
                         slot_tls_replace(mut state, SlotTls.Handshaking { conn: move conn, started_ns }, mut wire_tx, false)
-                        if wire_rx.len() > TLS_WIRE_RX_CAP { return (false, false) }
-                        return (true, false)
+                        if wire_rx.len() > TLS_WIRE_RX_CAP { return (false, false, false) }
+                        return (true, false, false)
                     }
-                    .Ok(.ServerEstablished { .. }) => {
+                    .Ok(.ServerEstablished { peer }) => {
+                        if peer.alpn == .Some("h2") { negotiated_h2 = true }
                         slot_tls_replace(mut state, SlotTls.Active { conn: move conn }, mut wire_tx, false)
                     }
                     _ => {
                         tls.Tls.close(move conn)
-                        return (false, false)
+                        return (false, false, false)
                     }
                 }
             }
@@ -203,15 +205,15 @@ priv fn tls_process_incoming(
                 if !tx_v.is_empty() { wire_tx.push_bytes(tx_v.view_of()) }
                 if !keep {
                     tls.Tls.close(move conn)
-                    return (false, false)
+                    return (false, false, negotiated_h2)
                 }
                 slot_tls_replace(mut state, SlotTls.Active { conn: move conn }, mut wire_tx, false)
-                return (true, peer_eof)
+                return (true, peer_eof, negotiated_h2)
             }
             other => slot_tls_replace(mut state, move other, mut wire_tx, false)
         }
     }
-    (true, false)
+    (true, false, negotiated_h2)
 }
 
 priv fn tls_seal_bytes(mut state: SlotTls, plain: [u8], mut wire_tx: std.bytes.Bytes) -> bool needs { tls.Tls } {

@@ -82,7 +82,7 @@ priv fn s3_call(
     path: str,
     query: str,
     body: [u8],
-) -> Option<S3Reply> needs { std.sys.Clock, std.sys.Net } {
+) -> Option<S3Reply> needs { std.sys.Clock, std.sys.Net, crypto.Crypto } {
     let addr = try { std.sys.SocketAddr.parse_ip(target.host, target.port)? } catch { std.Malformed { .. } => return .None }
     let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch { std.sys.IoError { .. } => return .None }
     defer { std.sys.Net.close_quiet(move fd) }
@@ -143,7 +143,7 @@ priv fn s3_call(
     .Some(S3Reply { status, headers: hstr, body: out_body })
 }
 
-priv fn run_cli_mb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_mb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     if pos.is_empty() {
         std.sys.Stdio.eprintln("usage: b4 mb <bucket|b4://bucket> [--endpoint host:port]")
@@ -168,7 +168,7 @@ priv fn run_cli_mb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-priv fn run_cli_rb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_rb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     if pos.is_empty() {
         std.sys.Stdio.eprintln("usage: b4 rb <bucket|b4://bucket> [--endpoint host:port]")
@@ -193,7 +193,7 @@ priv fn run_cli_rb(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-priv fn run_cli_ls(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_ls(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     let empty: [u8; 0] = []
     if pos.is_empty() {
@@ -243,7 +243,7 @@ priv fn run_cli_ls(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-priv fn run_cli_cp(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_cp(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     if pos.len() < 2u64 {
         std.sys.Stdio.eprintln("usage: b4 cp <local|b4://bucket/key> <b4://bucket/key|local> [--endpoint host:port]")
@@ -296,7 +296,7 @@ priv fn run_cli_cp(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-priv fn run_cli_rm(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_rm(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     if pos.is_empty() {
         std.sys.Stdio.eprintln("usage: b4 rm <b4://bucket/key> [--endpoint host:port]")
@@ -321,7 +321,7 @@ priv fn run_cli_rm(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-priv fn run_cli_stat(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli_stat(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, crypto.Crypto } {
     let (target, pos) = parse_cli_flags(args)
     if pos.is_empty() {
         std.sys.Stdio.eprintln("usage: b4 stat <b4://bucket/key> [--endpoint host:port]")

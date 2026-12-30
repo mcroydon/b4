@@ -2,7 +2,7 @@
 /// `4+2` RS storage daemon (`b4 node`), and live cluster dashboard (`b4 --top`).
 Package {
     name: "b4"
-    version: "0.3.5"
+    version: "0.3.6"
     src: "."
     entry: "b4.main"
     ffi: .Some { value: Ffi {} }
@@ -12,13 +12,15 @@ Package {
         Dep { name: "s3xml", caps: [] }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

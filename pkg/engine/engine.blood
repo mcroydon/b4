@@ -161,7 +161,7 @@ pub fn B4Store.stats(this: B4Store) -> Stats {
 
 /// Proactively scrubs the next active object in round-robin order (verifying ALL data + parity
 /// shards and healing silent bit-rot even on cold objects without client reads).
-pub fn B4Store.scrub_next_object(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn B4Store.scrub_next_object(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let n = this.meta_store.objects.len()
     if n == 0u64 {
         return ScrubReport { objects_scrubbed: 0u64, shards_checked: 0u64, corrupt_shards: 0u64, repaired_shards: 0u64 }
@@ -189,7 +189,7 @@ pub fn B4Store.scrub_next_object(mut this: B4Store) -> ScrubReport needs { std.s
 }
 
 /// Proactively scrubs every active object currently stored in `B4Store`.
-pub fn B4Store.scrub_all(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn B4Store.scrub_all(mut this: B4Store) -> ScrubReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let scrubbed = 0u64
     let checked = 0u64
     let corrupt = 0u64
@@ -230,7 +230,7 @@ pub fn B4Store.add_storage_node(mut this: B4Store, addr: str) -> bool {
 
 /// Rebalances all active objects onto the current HRW `storage_nodes` ring, migrating shards
 /// and persisting updated object manifests cleanly.
-pub fn B4Store.rebalance_all(mut this: B4Store) -> RebalanceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn B4Store.rebalance_all(mut this: B4Store) -> RebalanceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let checked = 0u64
     let rebalanced = 0u64
     let moved = 0u64
@@ -264,7 +264,7 @@ pub fn B4Store.rebalance_all(mut this: B4Store) -> RebalanceReport needs { std.s
 
 /// Decommissions `addr` from the active cluster ring (preserving minimum `k + m` RS capacity)
 /// and immediately migrates/reconstructs every shard off it onto surviving nodes.
-pub fn B4Store.decommission_storage_node(mut this: B4Store, addr: str) -> Option<RebalanceReport> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn B4Store.decommission_storage_node(mut this: B4Store, addr: str) -> Option<RebalanceReport> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let k = if this.chunk_config.data_shards == 0u32 { 4u32 } else { this.chunk_config.data_shards }
     let min_nodes = (k + this.chunk_config.parity_shards).to_u64()
     let found = false
@@ -309,7 +309,7 @@ pub fn B4Store.put_object(
     key: str,
     payload: [u8],
     options: PutOptions,
-) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     if this.meta_store.find_bucket(bucket).is_none() { fail Error.BucketNotFound }
 
     // Verify Content-MD5 if supplied by client (strict S3 integrity check!).
@@ -368,7 +368,7 @@ pub fn B4Store.get_object(
     bucket: str,
     key: str,
     version_id: str,
-) -> GetResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> GetResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     let rec = this.head_object(bucket, key, version_id)?
     let rr = try { chunk.read_blob(this.chunk_config, rec.manifest)? } catch {
         chunk.Error.IoFailed => fail Error.StorageError
@@ -387,7 +387,7 @@ pub fn B4Store.delete_object(
     bucket: str,
     key: str,
     version_id: str,
-) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     let (old_m, vid, is_dm) = try { this.meta_store.delete_object(bucket, key, version_id, now_epoch_s())? } catch { e => fail map_meta_err(e) }
     match old_m {
         .Some(m) => chunk.delete_blob(this.chunk_config, m)
@@ -407,7 +407,7 @@ pub fn B4Store.copy_object(
     mut this: B4Store,
     spec: CopySpec,
     replace_meta: Option<PutOptions>,
-) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     let got = this.get_object(spec.src_bucket, spec.src_key, "")?
     let options = match replace_meta {
         .Some(o) => o
@@ -438,7 +438,7 @@ pub fn B4Store.list_uploads(this: B4Store, bucket: str, prefix: str) -> Vec<s3xm
     try { this.meta_store.list_uploads(bucket, prefix)? } catch { e => fail map_meta_err(e) }
 }
 
-pub fn B4Store.apply_lifecycle(mut this: B4Store, bucket: str, now_s: i64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+pub fn B4Store.apply_lifecycle(mut this: B4Store, bucket: str, now_s: i64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let expired = this.meta_store.expire_lifecycle(bucket, now_s)
     for i in 0u64..expired.len() {
         chunk.delete_blob(this.chunk_config, expired[i])
@@ -458,7 +458,7 @@ pub struct CopyPartSpec {
 pub fn B4Store.upload_part_copy(
     mut this: B4Store,
     spec: CopyPartSpec,
-) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     let got = this.get_object(spec.src_bucket, spec.src_key, "")?
     if spec.copy_range.trim().is_empty() {
         return this.upload_part(spec.upload_id, spec.part_number, got.data)?
@@ -505,7 +505,7 @@ pub fn B4Store.upload_part(
     upload_id: str,
     part_number: u32,
     payload: [u8],
-) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     if part_number == 0u32 || part_number > 10000u32 { fail Error.InvalidPart }
     let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
     let md5_r = sigv4.md5_raw(payload)
@@ -548,7 +548,7 @@ pub fn B4Store.complete_multipart(
     mut this: B4Store,
     upload_id: str,
     requested_parts: Vec<s3xml.CompletePart>,
-) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+) -> PutResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     if requested_parts.is_empty() { fail Error.InvalidPart }
     let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
     let up = this.meta_store.uploads[ui].clone()
@@ -627,7 +627,7 @@ pub fn B4Store.complete_multipart(
     PutResult { etag: comp_etag, version_id: vid }
 }
 
-pub fn B4Store.abort_multipart(mut this: B4Store, upload_id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } fails { Error } {
+pub fn B4Store.abort_multipart(mut this: B4Store, upload_id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } fails { Error } {
     let .Some(ui) = this.meta_store.find_upload(upload_id) else { fail Error.UploadNotFound }
     let up = this.meta_store.uploads[ui].clone()
     for pi in 0u64..up.parts.len() {

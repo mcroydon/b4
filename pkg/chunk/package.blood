@@ -3,10 +3,11 @@
 /// with HRW placement, BLAKE3 bit-rot detection, and online self-healing.
 Package {
     name: "chunk"
-    version: "0.3.1"
+    version: "0.3.6"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [.Clock, .Fs, .Net, .Random]

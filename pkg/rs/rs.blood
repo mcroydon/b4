@@ -11,7 +11,7 @@
 ///   intact shards.
 namespace rs;
 
-pub const B4_VERSION: str = "0.3.5"
+pub const B4_VERSION: str = "0.3.6"
 priv const GF_POLY: u16 = 0x11du16
 
 @derive(Copy, Eq)
