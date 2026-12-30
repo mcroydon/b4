@@ -4,7 +4,7 @@
 /// over HTTP/TLS by `pkg/server` (`b4 server`).
 Package {
     name: "engine"
-    version: "0.3.4"
+    version: "0.3.5"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
@@ -12,6 +12,7 @@ Package {
         Dep { name: "s3xml", caps: [] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]

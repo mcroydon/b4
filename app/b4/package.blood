@@ -2,7 +2,7 @@
 /// `4+2` RS storage daemon (`b4 node`), and live cluster dashboard (`b4 --top`).
 Package {
     name: "b4"
-    version: "0.3.4"
+    version: "0.3.5"
     src: "."
     entry: "b4.main"
     ffi: .Some { value: Ffi {} }
@@ -13,6 +13,8 @@ Package {
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
