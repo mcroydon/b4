@@ -2,13 +2,14 @@
 /// and distributed `bloodpact` Multi-VSR + PAR coordination.
 Package {
     name: "meta"
-    version: "0.3.1"
+    version: "0.3.3"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
         Dep { name: "s3xml", caps: [] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
-    caps: [.Clock, .Fs, .Net, .Random]
-    test_caps: [.Clock, .Fs, .Net, .Random]
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 }

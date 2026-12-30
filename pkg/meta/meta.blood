@@ -87,9 +87,15 @@ pub struct Store {
     pub objects: Vec<ObjectRecord>
     pub uploads: Vec<MultipartUpload>
     pub next_seq: u64
+    pub use_sqlite_index: bool = false
+    pub indexed_list_queries: u64 = 0u64
 }
 
 pub fn Store.open(data_dir: str, bloodpact_addrs: Vec<str>) -> Store needs { std.sys.Fs } {
+    Store.open_with_sqlite(data_dir, bloodpact_addrs, false)
+}
+
+pub fn Store.open_with_sqlite(data_dir: str, bloodpact_addrs: Vec<str>, use_sqlite_index: bool) -> Store needs { std.sys.Fs } {
     let st = Store {
         data_dir: data_dir.clone(),
         bloodpact_addrs: bloodpact_addrs.clone(),
@@ -97,6 +103,8 @@ pub fn Store.open(data_dir: str, bloodpact_addrs: Vec<str>) -> Store needs { std
         objects: [],
         uploads: [],
         next_seq: 1u64,
+        use_sqlite_index,
+        indexed_list_queries: 0u64,
     }
     if !data_dir.is_empty() {
         let path = "${data_dir}/b4.meta"
@@ -117,6 +125,9 @@ pub fn Store.open(data_dir: str, bloodpact_addrs: Vec<str>) -> Store needs { std
                 }
             }
             .None => {}
+        }
+        if use_sqlite_index {
+            let _ = sqlite_index_rebuild(data_dir, st.buckets, st.objects)
         }
     }
     st
@@ -176,7 +187,7 @@ pub fn Store.create_bucket(mut this: Store, name: str, now_s: i64) needs { std.s
         let ok = this.sync_bloodpact("b4_bucket_${name}", "${now_s}", true)
         if !ok { fail Error.BucketAlreadyExists }
     }
-    this.buckets.push(BucketRecord {
+    let brec = BucketRecord {
         name: name.clone(),
         created_epoch_s: now_s,
         versioning: "",
@@ -184,7 +195,11 @@ pub fn Store.create_bucket(mut this: Store, name: str, now_s: i64) needs { std.s
         cors_xml: "",
         policy_json: "",
         lifecycle_xml: "",
-    })
+    }
+    this.buckets.push(brec.clone())
+    if this.use_sqlite_index && !this.data_dir.is_empty() {
+        sqlite_index_sync_bucket_create(this.data_dir, brec)
+    }
     this.save()
 }
 
@@ -200,6 +215,9 @@ pub fn Store.delete_bucket(mut this: Store, name: str) needs { std.sys.Fs } fail
         if i != bi { kept.push(this.buckets[i].clone()) }
     }
     this.buckets = kept
+    if this.use_sqlite_index && !this.data_dir.is_empty() {
+        sqlite_index_sync_bucket_delete(this.data_dir, name)
+    }
     this.save()
 }
 
@@ -261,6 +279,9 @@ pub fn Store.put_object(
                     replaced = .Some(this.objects[ei].manifest.clone())
                 }
                 this.objects[ei] = rec.clone()
+                if this.use_sqlite_index && !this.data_dir.is_empty() {
+                    sqlite_index_sync_put(this.data_dir, rec, false)
+                }
                 this.save()
                 return replaced
             }
@@ -268,6 +289,9 @@ pub fn Store.put_object(
         }
     }
     this.objects.push(rec.clone())
+    if this.use_sqlite_index && !this.data_dir.is_empty() {
+        sqlite_index_sync_put(this.data_dir, rec, versioned)
+    }
     this.save()
     replaced
 }
@@ -286,7 +310,7 @@ pub fn Store.delete_object(
 
     if versioned && version_id.is_empty() {
         let vid = this.next_id("dm")
-        this.objects.push(ObjectRecord {
+        let dm = ObjectRecord {
             bucket: bucket.clone(),
             key: key.clone(),
             version_id: vid.clone(),
@@ -305,7 +329,11 @@ pub fn Store.delete_object(
                 parity_shards: 0u32,
                 locations: [],
             },
-        })
+        }
+        this.objects.push(dm.clone())
+        if this.use_sqlite_index && !this.data_dir.is_empty() {
+            sqlite_index_sync_put(this.data_dir, dm, true)
+        }
         this.save()
         return (.None, vid, true)
     }
@@ -323,11 +351,27 @@ pub fn Store.delete_object(
                 if i != oi { kept.push(this.objects[i].clone()) }
             }
             this.objects = kept
+            if this.use_sqlite_index && !this.data_dir.is_empty() {
+                sqlite_index_sync_delete(this.data_dir, DeleteTarget { bucket: bucket.clone(), key: key.clone(), version_id: old_vid.clone() })
+            }
             this.save()
             (old_m, old_vid, false)
         }
         .None => (.None, "", false)
     }
+}
+
+/// Executes `ListObjectsV2` via the `bsqlite` B-tree index when enabled (`--meta-sqlite`),
+/// falling back seamlessly to in-memory `list_objects` otherwise.
+pub fn Store.list_objects_fs(mut this: Store, q: ListQuery) -> ListPage needs { std.sys.Fs } fails { Error } {
+    if this.find_bucket(q.bucket).is_none() { fail Error.BucketNotFound }
+    if this.use_sqlite_index && !this.data_dir.is_empty() {
+        if sqlite_index_list_objects(this.data_dir, q) is .Some(page) {
+            this.indexed_list_queries = this.indexed_list_queries + 1u64
+            return page
+        }
+    }
+    this.list_objects(q)?
 }
 
 /// Exact S3 `ListObjectsV2` / `ListObjects` engine with `prefix`, `delimiter`, `CommonPrefixes`,

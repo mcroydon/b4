@@ -64,3 +64,6 @@ jobs:
 
       - name: Run v0.3.2 Whole-Node Decommissioning & Automatic Shard Rebalance suite
         run: python3 conformance/rebalance_probe.py ./target/b4
+
+      - name: Run v0.3.3 bsqlite Indexed Metadata & Extended S3 Conformance suite
+        run: .cache/venv/bin/python3 conformance/s3_tests_compat.py ./target/b4

@@ -76,6 +76,8 @@ pub struct Stats {
     pub parity_shards: u32
     pub storage_nodes: u64
     pub bloodpact_nodes: u64
+    pub sqlite_index: bool
+    pub indexed_list_queries: u64
 }
 
 pub struct B4Store {
@@ -91,7 +93,11 @@ pub struct B4Store {
 }
 
 pub fn B4Store.open(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>) -> B4Store needs { std.sys.Fs } {
-    let ms = meta.Store.open(chunk_config.data_dir, bloodpact_addrs)
+    B4Store.open_with_sqlite(chunk_config, bloodpact_addrs, false)
+}
+
+pub fn B4Store.open_with_sqlite(chunk_config: chunk.Config, bloodpact_addrs: Vec<str>, use_sqlite_index: bool) -> B4Store needs { std.sys.Fs } {
+    let ms = meta.Store.open_with_sqlite(chunk_config.data_dir, bloodpact_addrs, use_sqlite_index)
     B4Store {
         chunk_config: chunk_config.clone(),
         meta_store: ms,
@@ -148,6 +154,8 @@ pub fn B4Store.stats(this: B4Store) -> Stats {
         parity_shards: this.chunk_config.parity_shards,
         storage_nodes: this.chunk_config.storage_nodes.len(),
         bloodpact_nodes: this.meta_store.bloodpact_addrs.len(),
+        sqlite_index: this.meta_store.use_sqlite_index,
+        indexed_list_queries: this.meta_store.indexed_list_queries,
     }
 }
 
@@ -416,6 +424,10 @@ pub fn B4Store.copy_object(
 
 pub fn B4Store.list_objects(this: B4Store, q: meta.ListQuery) -> meta.ListPage fails { Error } {
     try { this.meta_store.list_objects(q)? } catch { e => fail map_meta_err(e) }
+}
+
+pub fn B4Store.list_objects_indexed(mut this: B4Store, q: meta.ListQuery) -> meta.ListPage needs { std.sys.Fs } fails { Error } {
+    try { this.meta_store.list_objects_fs(q)? } catch { e => fail map_meta_err(e) }
 }
 
 pub fn B4Store.list_versions(this: B4Store, bucket: str, prefix: str, max_keys: u64) -> Vec<s3xml.VersionSummary> fails { Error } {

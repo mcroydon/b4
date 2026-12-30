@@ -1,0 +1,319 @@
+/// Pure-Blood `bsqlite` B-tree Indexed Metadata Backend for `b4` (`--meta-sqlite`).
+///
+/// Mirrors buckets and object records into `<data_dir>/b4_index.sqlite` with a composite
+/// B-tree index `idx_b4_objects_latest(bucket, latest, is_delete_marker, key)` so S3
+/// `ListObjectsV2` prefix/delimiter/start-after queries execute as indexed range scans
+/// rather than full linear scans, while remaining 100% C `sqlite3` interoperable.
+namespace meta;
+
+priv fn sqlite_index_file(data_dir: str) -> str {
+    "${data_dir}/b4_index.sqlite"
+}
+
+priv fn prefix_upper_bound(prefix: str) -> Option<str> {
+    let b = std.bytes.of_str(prefix)
+    if b.is_empty() { return .None }
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] < 0xffu8 {
+            let out: Vec<u8> = Vec.with_capacity(i + 1u64)
+            for k in 0u64..i { out.push(b[k]) }
+            out.push(b[i] + 1u8)
+            return .Some(std.text.from_utf8_lossy(out))
+        }
+    }
+    .None
+}
+
+priv fn open_index_db(data_dir: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return .None }
+    let _ = try { std.sys.Fs.create_dir(data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let path = sqlite_index_file(data_dir)
+    let db_res: Result<bsqlite.Database, bsqlite.Error> = try { .Ok(bsqlite.Database.open_rw_trusted(path)?) } catch { e => .Err(e) }
+    match move db_res {
+        .Ok(db) => {
+            let _p1: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA journal_mode = WAL")?; .None } catch { e => .Some(e) }
+            let _p2: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA synchronous = NORMAL")?; .None } catch { e => .Some(e) }
+            .Some(move db)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn ensure_index_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let err: Option<bsqlite.Error> = try {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS b4_buckets (name TEXT PRIMARY KEY, created_epoch_s INTEGER NOT NULL, versioning TEXT NOT NULL, public_read INTEGER NOT NULL)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS b4_objects (bucket TEXT NOT NULL, key TEXT NOT NULL, version_id TEXT NOT NULL, latest INTEGER NOT NULL, is_delete_marker INTEGER NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT NOT NULL, created_epoch_s INTEGER NOT NULL, PRIMARY KEY (bucket, key, version_id))")?
+        let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_b4_objects_latest ON b4_objects(bucket, latest, is_delete_marker, key)")?
+        .None
+    } catch { e => .Some(e) }
+    err.is_none()
+}
+
+/// Initializes `<data_dir>/b4_index.sqlite` and rebuilds the B-tree index from in-memory metadata.
+pub fn sqlite_index_rebuild(data_dir: str, buckets: [BucketRecord], objects: [ObjectRecord]) -> bool needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return false }
+    defer db.close()
+    if !ensure_index_schema(mut db) { return false }
+    let err: Option<bsqlite.Error> = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("DELETE FROM b4_buckets")?
+        let _ = db.exec("DELETE FROM b4_objects")?
+        for bi in 0u64..buckets.len() {
+            let b = buckets[bi]
+            let pub_i = if b.public_read { 1i64 } else { 0i64 }
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO b4_buckets (name, created_epoch_s, versioning, public_read) VALUES (?, ?, ?, ?)",
+                [.Text(std.bytes.of_str(b.name)), .Int(b.created_epoch_s), .Text(std.bytes.of_str(b.versioning)), .Int(pub_i)],
+            )?
+        }
+        for oi in 0u64..objects.len() {
+            let o = objects[oi]
+            let _ = db.exec_params(
+                "UPDATE b4_objects SET latest = 0 WHERE bucket = ? AND key = ? AND latest = 1",
+                [.Text(std.bytes.of_str(o.bucket)), .Text(std.bytes.of_str(o.key))],
+            )?
+            let dm_i = if o.is_delete_marker { 1i64 } else { 0i64 }
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO b4_objects (bucket, key, version_id, latest, is_delete_marker, etag, size, content_type, created_epoch_s) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                [
+                    .Text(std.bytes.of_str(o.bucket)),
+                    .Text(std.bytes.of_str(o.key)),
+                    .Text(std.bytes.of_str(o.version_id)),
+                    .Int(dm_i),
+                    .Text(std.bytes.of_str(o.etag)),
+                    .Int(o.size.to_i64()),
+                    .Text(std.bytes.of_str(o.content_type)),
+                    .Int(o.created_epoch_s),
+                ],
+            )?
+        }
+        let _ = db.exec("COMMIT")?
+        .None
+    } catch {
+        e => {
+            let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+            .Some(e)
+        }
+    }
+    err.is_none()
+}
+
+priv fn sqlite_index_sync_bucket_create(data_dir: str, b: BucketRecord) needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return }
+    defer db.close()
+    if !ensure_index_schema(mut db) { return }
+    let pub_i = if b.public_read { 1i64 } else { 0i64 }
+    let _e: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO b4_buckets (name, created_epoch_s, versioning, public_read) VALUES (?, ?, ?, ?)",
+            [.Text(std.bytes.of_str(b.name)), .Int(b.created_epoch_s), .Text(std.bytes.of_str(b.versioning)), .Int(pub_i)],
+        )?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn sqlite_index_sync_bucket_delete(data_dir: str, name: str) needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return }
+    defer db.close()
+    let _e: Option<bsqlite.Error> = try {
+        let _ = db.exec_params("DELETE FROM b4_buckets WHERE name = ?", [.Text(std.bytes.of_str(name))])?
+        let _ = db.exec_params("DELETE FROM b4_objects WHERE bucket = ?", [.Text(std.bytes.of_str(name))])?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn sqlite_index_sync_put(data_dir: str, rec: ObjectRecord, versioned: bool) needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return }
+    defer db.close()
+    if !ensure_index_schema(mut db) { return }
+    let dm_i = if rec.is_delete_marker { 1i64 } else { 0i64 }
+    let _e: Option<bsqlite.Error> = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        if !versioned {
+            let _ = db.exec_params(
+                "DELETE FROM b4_objects WHERE bucket = ? AND key = ?",
+                [.Text(std.bytes.of_str(rec.bucket)), .Text(std.bytes.of_str(rec.key))],
+            )?
+        } else {
+            let _ = db.exec_params(
+                "UPDATE b4_objects SET latest = 0 WHERE bucket = ? AND key = ? AND latest = 1",
+                [.Text(std.bytes.of_str(rec.bucket)), .Text(std.bytes.of_str(rec.key))],
+            )?
+        }
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO b4_objects (bucket, key, version_id, latest, is_delete_marker, etag, size, content_type, created_epoch_s) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            [
+                .Text(std.bytes.of_str(rec.bucket)),
+                .Text(std.bytes.of_str(rec.key)),
+                .Text(std.bytes.of_str(rec.version_id)),
+                .Int(dm_i),
+                .Text(std.bytes.of_str(rec.etag)),
+                .Int(rec.size.to_i64()),
+                .Text(std.bytes.of_str(rec.content_type)),
+                .Int(rec.created_epoch_s),
+            ],
+        )?
+        let _ = db.exec("COMMIT")?
+        .None
+    } catch {
+        e => {
+            let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+            .Some(e)
+        }
+    }
+}
+
+priv struct DeleteTarget {
+    bucket: str
+    key: str
+    version_id: str
+}
+
+priv fn sqlite_index_sync_delete(data_dir: str, target: DeleteTarget) needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return }
+    defer db.close()
+    let _e: Option<bsqlite.Error> = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec_params(
+            "DELETE FROM b4_objects WHERE bucket = ? AND key = ? AND version_id = ?",
+            [.Text(std.bytes.of_str(target.bucket)), .Text(std.bytes.of_str(target.key)), .Text(std.bytes.of_str(target.version_id))],
+        )?
+        // Promote newest remaining version of `(bucket, key)` to `latest = 1` if any exists.
+        let _ = db.exec_params(
+            "UPDATE b4_objects SET latest = 1 WHERE rowid = (SELECT MAX(rowid) FROM b4_objects WHERE bucket = ? AND key = ?)",
+            [.Text(std.bytes.of_str(target.bucket)), .Text(std.bytes.of_str(target.key))],
+        )?
+        let _ = db.exec("COMMIT")?
+        .None
+    } catch {
+        e => {
+            let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+            .Some(e)
+        }
+    }
+}
+
+priv fn owned_val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b)
+        .Blob(b) => std.text.from_utf8_lossy(b)
+        .Int(n) => "${n}"
+        .Real(r) => "${r}"
+        .Null => ""
+    }
+}
+
+priv fn owned_val_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        _ => 0i64
+    }
+}
+
+/// Executes an indexed B-tree range scan against `<data_dir>/b4_index.sqlite` for `ListObjectsV2`.
+pub fn sqlite_index_list_objects(data_dir: str, q: ListQuery) -> Option<ListPage> needs { std.sys.Fs } {
+    let .Some(db) = open_index_db(data_dir) else { return .None }
+    defer db.close()
+    let limit = if q.max_keys == 0u64 || q.max_keys > 1000u64 { 1000u64 } else { q.max_keys }
+    let has_pfx = !q.prefix.is_empty()
+    let upper_opt = prefix_upper_bound(q.prefix)
+    let has_after = !q.start_after.is_empty()
+
+    let sql = "SELECT key, etag, size, created_epoch_s FROM b4_objects WHERE bucket = ? AND latest = 1 AND is_delete_marker = 0"
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(q.bucket))]
+    if has_pfx {
+        sql = "${sql} AND key >= ?"
+        params.push(.Text(std.bytes.of_str(q.prefix)))
+        if upper_opt is .Some(ub) {
+            sql = "${sql} AND key < ?"
+            params.push(.Text(std.bytes.of_str(ub)))
+        }
+    }
+    if has_after {
+        sql = "${sql} AND key > ?"
+        params.push(.Text(std.bytes.of_str(q.start_after)))
+    }
+    // When no delimiter folding is requested, let SQLite stop at `limit + 1` via B-tree range scan!
+    if q.delimiter.is_empty() {
+        sql = "${sql} ORDER BY key ASC LIMIT ?"
+        params.push(.Int((limit + 1u64).to_i64()))
+    } else {
+        sql = "${sql} ORDER BY key ASC"
+    }
+
+    let rs_res: Result<bsqlite.RowSet, bsqlite.Error> = try { .Ok(db.query_params(sql, params)?) } catch { e => .Err(e) }
+    let .Ok(rs) = rs_res else { return .None }
+
+    let contents: Vec<s3xml.ObjectSummary> = []
+    let prefixes: Vec<str> = []
+    let truncated = false
+    let last_emitted = ""
+    let pfx_len = std.bytes.of_str(q.prefix).len()
+    let delim_b = std.bytes.of_str(q.delimiter)
+
+    for r in 0u64..rs.rows.len() {
+        let vals = rs.rows[r].vals
+        if vals.len() < 4u64 { continue }
+        let key = owned_val_str(vals[0u64])
+        if has_pfx && !key.starts_with(q.prefix) { continue }
+        let etag = owned_val_str(vals[1u64])
+        let sz_i = owned_val_i64(vals[2u64])
+        let sz = if sz_i > 0i64 { sz_i.to_u64() } else { 0u64 }
+        let ts = owned_val_i64(vals[3u64])
+
+        let folded: Option<str> = if !delim_b.is_empty() {
+            let kb = std.bytes.of_str(key)
+            let hit: Option<u64> = if pfx_len + delim_b.len() <= kb.len() {
+                for pos in pfx_len..(kb.len() - delim_b.len() + 1u64) {
+                    let eq = for d in 0u64..delim_b.len() {
+                        if kb[pos + d] != delim_b[d] { break false }
+                    } else { true }
+                    if eq { break .Some(pos + delim_b.len()) }
+                } else { .None }
+            } else { .None }
+            match hit {
+                .Some(end_pos) => .Some(std.text.from_utf8_lossy(kb[0u64..end_pos]))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        match folded {
+            .Some(cp) => {
+                let already = for pi in 0u64..prefixes.len() {
+                    if prefixes[pi] == cp { break true }
+                } else { false }
+                if already { continue }
+                if contents.len() + prefixes.len() >= limit {
+                    truncated = true
+                    break
+                }
+                prefixes.push(cp.clone())
+                last_emitted = cp
+            }
+            .None => {
+                if contents.len() + prefixes.len() >= limit {
+                    truncated = true
+                    break
+                }
+                contents.push(s3xml.ObjectSummary {
+                    key: key.clone(),
+                    last_modified_iso: s3xml.format_iso8601_utc(ts),
+                    etag,
+                    size: sz,
+                })
+                last_emitted = key
+            }
+        }
+    }
+
+    .Some(ListPage {
+        contents,
+        common_prefixes: prefixes,
+        is_truncated: truncated,
+        next_token: if truncated { last_emitted } else { "" },
+    })
+}

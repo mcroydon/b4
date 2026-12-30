@@ -232,6 +232,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let peer_cert = ""
         let peer_key = ""
         let peer_sni = "localhost"
+        let meta_sqlite = false
 
         let i = 1u64
         while i < args.len() {
@@ -269,6 +270,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if args[i] == "--peer-key" && i + 1u64 < args.len() { peer_key = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--peer-sni" && i + 1u64 < args.len() { peer_sni = args[i + 1u64].clone(); i = i + 2u64 }
             else if args[i] == "--anon" { anon = true; i = i + 1u64 }
+            else if args[i] == "--meta-sqlite" { meta_sqlite = true; i = i + 1u64 }
             else { i = i + 1u64 }
         }
 
@@ -301,6 +303,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             peer_tls,
             stripe_bytes,
             scrub_interval_s,
+            meta_sqlite,
         }
         return try { server.run(cfg)? } catch {
             server.RunError { detail } => {

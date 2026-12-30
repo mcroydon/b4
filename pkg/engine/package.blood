@@ -4,15 +4,15 @@
 /// over HTTP/TLS by `pkg/server` (`b4 server`).
 Package {
     name: "engine"
-    version: "0.3.1"
+    version: "0.3.3"
     src: "."
     deps: [
         Dep { name: "rs", caps: [] }
         Dep { name: "sigv4", caps: [] }
         Dep { name: "s3xml", caps: [] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
     ]
-    caps: [.Clock, .Fs, .Net, .Random]
-    test_caps: [.Clock, .Fs, .Net, .Random]
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 }

@@ -28,5 +28,6 @@
 ## v0.3.2 — Whole-Node Decommissioning & Automatic HRW Shard Rebalancing ✅ (Current)
 - [x] **Elastic Cluster Rebalancing (`pkg/chunk.rebalance_blob`, `pkg/engine`, `pkg/server`):** Live `GET /_b4/nodes`, `POST /_b4/nodes/add`, `POST /_b4/rebalance`, and `POST /_b4/decommission` (preserving `k+m` RS redundancy, reconstructing missing shards from dead/crashed nodes via Cauchy RS, migrating shards to new HRW targets, and cleaning up old node copies), verified by `conformance/rebalance_probe.py`
 
-## Next Priorities (v0.3.x Backlog)
-- [ ] **`bsqlite` Indexed Metadata Option & `ceph/s3-tests` (MIT) CI Suite**
+## v0.3.3 — `bsqlite` Indexed Metadata & Extended S3 Conformance Suite ✅ (Current)
+- [x] **Pure-Blood `bsqlite` B-tree Indexed Metadata (`--meta-sqlite`, `pkg/meta/sqlite_index.blood`):** Composite B-tree index `idx_b4_objects_latest(bucket, latest, is_delete_marker, key)` in `<data_dir>/b4_index.sqlite` accelerating `ListObjectsV2` prefix/delimiter/pagination range scans with C `sqlite3` `PRAGMA integrity_check` interoperability (`meta_sqlite` & `indexed_list_queries` telemetry)
+- [x] **Extended `ceph/s3-tests`-style S3 Conformance Suite (`conformance/s3_tests_compat.py`):** 14 automated `boto3` conformance suites covering bucket validation, pagination, prefix/delimiter folding, byte-range GET (`416`), conditionals (`If-Match`/`If-None-Match: *`), tagging, custom metadata, `CopyObject`, bulk `DeleteObjects`, multipart + `UploadPartCopy` + `Abort`, versioning + delete markers, CORS, Lifecycle, Presigned URLs, and C `sqlite3` verification of `b4_index.sqlite`

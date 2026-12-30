@@ -40,6 +40,7 @@ pub struct Config {
     pub peer_tls: Option<chunk.PeerTlsConfig> = .None
     pub stripe_bytes: u64 = chunk.DEFAULT_STRIPE_BYTES
     pub scrub_interval_s: u64 = 60u64
+    pub meta_sqlite: bool = false
 }
 
 pub struct RunError {
@@ -422,7 +423,8 @@ priv fn handle_s3_request(
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let mtls_flag = if config.peer_tls is .Some(_) { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"rebalance_runs_total\":${st.rebalance_runs_total},\"rebalance_shards_moved\":${st.rebalance_shards_moved},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        let sq_flag = if st.sqlite_index { "true" } else { "false" }
+        let j = "{\"ok\":true,\"version\":\"${rs.B4_VERSION}\",\"tls\":${tls_flag},\"peer_mtls\":${mtls_flag},\"meta_sqlite\":${sq_flag},\"indexed_list_queries\":${st.indexed_list_queries},\"buckets\":${st.buckets},\"objects\":${st.objects},\"total_bytes\":${st.total_bytes},\"rs_repairs_total\":${st.rs_repairs_total},\"scrub_runs_total\":${st.scrub_runs_total},\"scrub_shards_checked\":${st.scrub_shards_checked},\"scrub_repairs_total\":${st.scrub_repairs_total},\"rebalance_runs_total\":${st.rebalance_runs_total},\"rebalance_shards_moved\":${st.rebalance_shards_moved},\"stripe_bytes\":${st.stripe_bytes},\"data_shards\":${st.data_shards},\"parity_shards\":${st.parity_shards},\"storage_nodes\":${st.storage_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
         return HttpResponse { status: "200 OK", content_type: "application/json", extra_headers: "X-Content-Type-Options: nosniff\r\n", body: std.bytes.of_str(j), is_head, head_content_length: .None }
     }
     if raw_path == "/_b4/scrub" && method == "POST" {
@@ -682,7 +684,7 @@ priv fn handle_s3_request(
                 query_val(query, "marker")
             }
             let page = try {
-                store.list_objects(meta.ListQuery { bucket: bucket.clone(), prefix: prefix.clone(), delimiter: delimiter.clone(), start_after: start_after.clone(), max_keys: max_k })?
+                store.list_objects_indexed(meta.ListQuery { bucket: bucket.clone(), prefix: prefix.clone(), delimiter: delimiter.clone(), start_after: start_after.clone(), max_keys: max_k })?
             } catch { e => return map_engine_err(e, raw_path, req_id, is_head) }
 
             let params = s3xml.ListObjectsV2Params {
@@ -919,7 +921,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
         peer_tls: config.peer_tls.clone(),
         stripe_bytes: if config.stripe_bytes == 0u64 { chunk.DEFAULT_STRIPE_BYTES } else { config.stripe_bytes },
     }
-    let store = engine.B4Store.open(chunk_cfg, config.bloodpact_addrs)
+    let store = engine.B4Store.open_with_sqlite(chunk_cfg, config.bloodpact_addrs, config.meta_sqlite)
     let otel_rt = otel_from_env()
 
     let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()

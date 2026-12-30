@@ -12,8 +12,8 @@ Package {
         Dep { name: "s3xml", caps: [] }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
