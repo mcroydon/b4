@@ -12,4 +12,5 @@ Package {
     ]
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Fs, .Net, .Random]
+    ffi: .Some { value: Ffi {} }
 }
