@@ -719,7 +719,7 @@ priv fn DaemonSlot.empty() -> DaemonSlot {
     DaemonSlot { alive: false, raw_fd: -1i32, rx: std.bytes.Bytes.new() }
 }
 
-priv fn close_dslot(mut slots: Vec<DaemonSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_dslot(mut slots: Vec<DaemonSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !slots[idx].alive { return }
     let rfd = slots[idx].raw_fd
     slots[idx].alive = false
@@ -731,7 +731,7 @@ priv fn close_dslot(mut slots: Vec<DaemonSlot>, mut poll: std.sys.Poller, idx: u
     }
 }
 
-priv fn send_raw_resp(raw_fd: i32, status: str, content_type: str, body: [u8]) needs { std.sys.Net, std.sys.Clock } {
+priv fn send_raw_resp(raw_fd: i32, status: str, content_type: str, body: [u8]) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let head = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nServer: b4-node/${rs.B4_VERSION}\r\n\r\n"
     let hb = std.bytes.of_str(head)
     let f = std.os.from_raw(raw_fd)
@@ -770,7 +770,7 @@ pub fn run_storage_daemon(
     bind_port: u16,
     data_dir: str,
     node_name: str,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Error } {
     ensure_dir(data_dir)?
     let shards_dir = "${data_dir}/shards"
     ensure_dir(shards_dir)?

@@ -1,6 +1,6 @@
 # b4
 
-**Pure-Blood S3 / Backblaze B2 / Cloudflare R2-compatible object store** (`Blood 0.0.28`, MIT licensed, zero `unsafe`, `0` lint findings) — engineered to **scale down** to an embedded zero-socket library inside [`bloodmist`](https://github.com/mcroydon/bloodmist) or a single-binary server, and **scale up** across distributed storage daemons with **4 MiB striped `4+2` Cauchy Reed-Solomon erasure coding**, **HTTP/2**, **AWS-LC TLS 1.3 & SigV4**, and **Ed25519 Peer mTLS 1.3** coordinated by [`bloodpact`](https://github.com/mcroydon/bloodpact).
+**Pure-Blood S3 / Backblaze B2 / Cloudflare R2-compatible object store** (`Blood 0.0.30`, MIT licensed, zero `unsafe`, `0` lint findings) — engineered to **scale down** to an embedded zero-socket library inside [`bloodmist`](https://github.com/mcroydon/bloodmist) or a single-binary server, and **scale up** across distributed storage daemons with **4 MiB striped `4+2` Cauchy Reed-Solomon erasure coding**, **HTTP/2**, **AWS-LC TLS 1.3 & SigV4**, and **Ed25519 Peer mTLS 1.3** coordinated by [`bloodpact`](https://github.com/mcroydon/bloodpact).
 
 ```text
   Clients: boto3 / aws s3 / rclone / Presigned URLs / Public Buckets / bloodmist Workers

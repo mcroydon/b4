@@ -309,7 +309,7 @@ pub fn peer_mtls_exchange(
     let now_ts = std.sys.Clock.wall()
     let shared_roots = std.sync.Shared.new(move roots)
     let conn_res: Result<tls.Conn, tls.Error> = try {
-        .Ok(tls.Tls.open_client(server_name_for(host, pt.server_name), shared_roots, ["b4-mtls/1"], [], seed, now_ts)?)
+        .Ok(tls.Tls.open_client(server_name_for(host, pt.server_name), shared_roots, ["b4-mtls/1"], [], [], seed, now_ts)?)
     } catch { e => .Err(e) }
     std.sync.Shared.release(move shared_roots)
     let .Ok(conn) = move conn_res else { return .None }
