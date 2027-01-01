@@ -10,8 +10,8 @@ Package {
         Dep { name: "rs", caps: [] }
         Dep { name: "sigv4", caps: [] }
         Dep { name: "s3xml", caps: [] }
-        Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "meta", caps: [.Clock, .Fs, .Net, .Random, .Stdio], allow_ffi: true }
         Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

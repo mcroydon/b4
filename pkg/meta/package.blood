@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep { name: "rs", caps: [] }
         Dep { name: "s3xml", caps: [] }
-        Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "chunk", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
